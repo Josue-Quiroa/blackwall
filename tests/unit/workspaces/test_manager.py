@@ -155,6 +155,24 @@ class TestWorkspaceManagerActive:
         mgr.set_active("newws")
         assert "newws" in mgr.list_workspaces()
 
+    def test_get_active_raises_when_marker_empty(self, tmp_path):
+        mgr = WorkspaceManager(root=tmp_path)
+        mgr.active_marker().write_text("", encoding="utf-8")
+        with pytest.raises(WorkspaceError):
+            mgr.get_active()
+
+    def test_get_active_raises_when_marker_invalid(self, tmp_path):
+        mgr = WorkspaceManager(root=tmp_path)
+        mgr.active_marker().write_text("../evil", encoding="utf-8")
+        with pytest.raises(WorkspaceError):
+            mgr.get_active()
+
+    def test_set_active_leaves_no_temp_marker(self, tmp_path):
+        mgr = WorkspaceManager(root=tmp_path)
+        mgr.set_active("ws1")
+        assert mgr.active_marker().read_text(encoding="utf-8") == "ws1"
+        assert not list(mgr.workspaces_dir.glob(".active.*.tmp"))
+
 
 class TestWorkspaceManagerTargets:
     def test_add_valid_target(self, tmp_path):
