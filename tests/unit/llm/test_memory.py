@@ -1,10 +1,10 @@
 """Tests for pentestagent.llm.memory (ConversationMemory)."""
 
-import pytest
 from unittest.mock import AsyncMock
 
-from pentestagent.llm.memory import ConversationMemory
+import pytest
 
+from pentestagent.llm.memory import ConversationMemory
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -178,6 +178,54 @@ class TestGetMessagesWithSummary:
         # Same history, same split point → should use cache
         await mem.get_messages_with_summary(history, llm_call)
         assert llm_call.call_count == call_count_after_first
+
+    @pytest.mark.asyncio
+    async def test_incremental_summary_only_summarizes_newly_older_messages(self):
+        mem = ConversationMemory(
+            max_tokens=200,
+            reserve_ratio=1.0,
+            recent_to_keep=2,
+            summarize_threshold=0.1,
+        )
+        llm_call = AsyncMock(return_value="first-summary")
+        history = [_msg("user", f"msg-{i} " + "word " * 20) for i in range(20)]
+        await mem.get_messages_with_summary(history, llm_call)
+        assert mem._summarized_count == 18
+
+        llm_call.reset_mock()
+        llm_call.return_value = "second-summary"
+        history.append(_msg("user", "msg-20 " + "word " * 20))
+
+        result = await mem.get_messages_with_summary(history, llm_call)
+
+        assert mem._summarized_count == 19
+        assert llm_call.call_count == 1
+        prompt = llm_call.call_args.args[0]
+        assert "msg-18" in prompt
+        assert "msg-0" not in prompt
+        summary_message = result[0]["content"]
+        assert "first-summary" in summary_message
+        assert "second-summary" in summary_message
+
+    @pytest.mark.asyncio
+    async def test_each_turn_summarizes_only_the_new_chunk(self):
+        mem = ConversationMemory(
+            max_tokens=200,
+            reserve_ratio=1.0,
+            recent_to_keep=2,
+            summarize_threshold=0.1,
+        )
+        llm_call = AsyncMock(return_value="summary")
+        history = [_msg("user", f"msg-{i} " + "word " * 20) for i in range(20)]
+        await mem.get_messages_with_summary(history, llm_call)
+        llm_call.reset_mock()
+
+        for i in range(1, 6):
+            history.append(_msg("user", f"msg-{19 + i} " + "word " * 20))
+            await mem.get_messages_with_summary(history, llm_call)
+
+        assert llm_call.call_count == 5
+        assert mem._summarized_count == len(history) - 2
 
 
 # ---------------------------------------------------------------------------
