@@ -8,10 +8,10 @@ from pentestagent.workspaces.manager import (
     WorkspaceManager,
 )
 
-
 # ---------------------------------------------------------------------------
 # TargetManager.normalize_target
 # ---------------------------------------------------------------------------
+
 
 class TestTargetManagerNormalize:
     def test_valid_ipv4(self):
@@ -69,6 +69,7 @@ class TestTargetManagerValidate:
 # WorkspaceManager — name validation (path traversal security)
 # ---------------------------------------------------------------------------
 
+
 class TestWorkspaceNameValidation:
     def test_valid_name(self, tmp_path):
         mgr = WorkspaceManager(root=tmp_path)
@@ -107,6 +108,7 @@ class TestWorkspaceNameValidation:
 # ---------------------------------------------------------------------------
 # WorkspaceManager — CRUD
 # ---------------------------------------------------------------------------
+
 
 class TestWorkspaceManagerCreate:
     def test_create_workspace(self, tmp_path):
@@ -241,3 +243,35 @@ class TestWorkspaceManagerMeta:
         meta_path.write_text("{ invalid yaml: [unclosed", encoding="utf-8")
         with pytest.raises(WorkspaceError):
             mgr.get_meta("ws")
+
+
+class TestWorkspaceManagerActiveMarkerFailClosed:
+    def test_empty_active_marker_raises(self, tmp_path):
+        mgr = WorkspaceManager(root=tmp_path)
+        marker = mgr.active_marker()
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("", encoding="utf-8")
+
+        with pytest.raises(WorkspaceError, match="empty"):
+            mgr.get_active()
+
+    def test_whitespace_active_marker_raises(self, tmp_path):
+        mgr = WorkspaceManager(root=tmp_path)
+        marker = mgr.active_marker()
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("   \n", encoding="utf-8")
+
+        with pytest.raises(WorkspaceError, match="empty"):
+            mgr.get_active()
+
+    def test_set_active_leaves_no_temporary_marker(self, tmp_path):
+        mgr = WorkspaceManager(root=tmp_path)
+        mgr.set_active("ws1")
+
+        leftovers = [
+            path.name
+            for path in mgr.workspaces_dir.iterdir()
+            if path.name.startswith(".active.")
+        ]
+        assert leftovers == []
+        assert mgr.get_active() == "ws1"
