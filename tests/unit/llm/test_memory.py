@@ -88,6 +88,18 @@ class TestGetMessages:
         for msg in result:
             assert isinstance(msg, dict)
 
+    def test_truncation_does_not_start_on_tool_message(self):
+        """A truncated window must not open with an orphaned tool result."""
+        mem = ConversationMemory(max_tokens=10, reserve_ratio=1.0)
+        history = [
+            _msg("assistant", "calling tool"),
+            _msg("tool", "huge tool output " + "word " * 50),
+            _msg("assistant", "done"),
+        ]
+        result = mem.get_messages(history)
+        assert result
+        assert result[0]["role"] != "tool"
+
 
 # ---------------------------------------------------------------------------
 # Token counting
@@ -226,6 +238,61 @@ class TestGetMessagesWithSummary:
 
         assert llm_call.call_count == 5
         assert mem._summarized_count == len(history) - 2
+
+    @pytest.mark.asyncio
+    async def test_kept_window_never_starts_on_tool_message(self):
+        """Parallel tool calls: the split point must not orphan a tool result.
+
+        Providers such as DeepSeek reject a role=tool message whose assistant
+        tool_calls turn is missing from the request.
+        """
+        mem = ConversationMemory(
+            max_tokens=200,
+            reserve_ratio=1.0,
+            recent_to_keep=2,
+            summarize_threshold=0.1,
+        )
+        llm_call = AsyncMock(return_value="summary")
+        history = [
+            _msg("user", "run the scans " + "word " * 20),
+            _msg("assistant", "calling tools " + "word " * 20),
+            _msg("tool", "result a " + "word " * 20),
+            _msg("tool", "result b " + "word " * 20),
+        ]
+        # split_point = 4 - 2 = 2 lands exactly on a tool message
+        assert history[2]["role"] == "tool"
+
+        result = await mem.get_messages_with_summary(history, llm_call)
+
+        kept = [m for m in result if not m["content"].startswith("Previous")]
+        assert kept[0]["role"] == "assistant"
+        assert mem._summarized_count == 1
+
+    @pytest.mark.asyncio
+    async def test_cached_summary_window_never_starts_on_tool_message(self):
+        """The cached-summary branch uses the same split point."""
+        mem = ConversationMemory(
+            max_tokens=200,
+            reserve_ratio=1.0,
+            recent_to_keep=2,
+            summarize_threshold=0.1,
+        )
+        llm_call = AsyncMock(return_value="summary")
+        history = [
+            _msg("user", "start " + "word " * 20),
+            _msg("assistant", "calling tools " + "word " * 20),
+            _msg("tool", "result a " + "word " * 20),
+            _msg("tool", "result b " + "word " * 20),
+        ]
+        await mem.get_messages_with_summary(history, llm_call)
+        llm_call.reset_mock()
+
+        # Same history again: cached branch, split_point <= _summarized_count
+        result = await mem.get_messages_with_summary(history, llm_call)
+
+        llm_call.assert_not_called()
+        kept = [m for m in result if not m["content"].startswith("Previous")]
+        assert kept[0]["role"] == "assistant"
 
 
 # ---------------------------------------------------------------------------
