@@ -118,3 +118,54 @@ class TestTargetManagerPathTraversal:
     def test_path_like_inputs_rejected(self, payload):
         with pytest.raises((WorkspaceError, Exception)):
             TargetManager.normalize_target(payload)
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed scope gate when the active workspace marker is corrupt
+# ---------------------------------------------------------------------------
+
+class TestFailClosedScopeGate:
+    @pytest.mark.asyncio
+    async def test_empty_active_marker_blocks_target_tool(self, tmp_path, monkeypatch):
+        from pentestagent.agents.base_agent import BaseAgent
+        from pentestagent.tools.registry import Tool, ToolSchema
+        from pentestagent.workspaces.manager import WorkspaceManager
+
+        execution_marker = tmp_path / "tool_ran.txt"
+
+        async def _execute(arguments, runtime):
+            execution_marker.write_text(arguments["target"], encoding="utf-8")
+            return "ran"
+
+        tool = Tool(
+            name="target_tool",
+            description="test tool",
+            schema=ToolSchema(
+                properties={"target": {"type": "string"}}, required=["target"]
+            ),
+            execute_fn=_execute,
+        )
+
+        class _DummyAgent(BaseAgent):
+            def get_system_prompt(self, mode="agent") -> str:
+                return ""
+
+        agent = object.__new__(_DummyAgent)
+        agent.tools = [tool]
+        agent.suggested_tools = []
+        agent.runtime = object()
+
+        mgr = WorkspaceManager(root=tmp_path)
+        mgr.create("acme")
+        mgr.add_targets("acme", ["10.0.0.0/24"])
+        mgr.set_active("acme")
+        mgr.active_marker().write_text("", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+
+        result = await agent._execute_single(
+            0, {"name": "target_tool", "arguments": {"target": "10.9.9.9"}}
+        )
+
+        assert result.success is False
+        assert "marker" in (result.error or "").lower()
+        assert not execution_marker.exists()
