@@ -2,7 +2,11 @@
 
 import pytest
 
-from pentestagent.workspaces.validation import gather_candidate_targets, is_target_in_scope
+from pentestagent.workspaces.validation import (
+    gather_candidate_targets,
+    gather_command_targets,
+    is_target_in_scope,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -166,3 +170,39 @@ class TestScopeBypassAttempts:
 
     def test_path_traversal_in_hostname_rejected(self):
         assert is_target_in_scope("../etc/passwd", ["192.168.1.0/24"]) is False
+
+
+# ---------------------------------------------------------------------------
+# gather_command_targets
+# ---------------------------------------------------------------------------
+
+class TestGatherCommandTargets:
+    def test_url_host_extracted(self):
+        assert gather_command_targets("curl -s http://out-of-scope-host.com/a/b") == ["out-of-scope-host.com"]
+
+    def test_url_host_with_userinfo_port_and_query(self):
+        assert gather_command_targets("curl http://user:pw@10.0.0.5:8080/x?y=1") == ["10.0.0.5"]
+
+    def test_bare_ipv4_extracted(self):
+        assert "10.0.0.1" in gather_command_targets("nmap -sV 10.0.0.1 -p 80")
+
+    def test_ipv4_with_port_stripped(self):
+        assert gather_command_targets("curl 10.0.0.9:8000/health") == ["10.0.0.9"]
+
+    def test_cidr_reduces_to_network_address(self):
+        assert "192.168.1.0" in gather_command_targets("nmap 192.168.1.0/24")
+
+    def test_bare_hostname_extracted(self):
+        assert "out-of-scope-host.com" in gather_command_targets("nmap -sV out-of-scope-host.com")
+
+    def test_filenames_are_not_targets(self):
+        assert gather_command_targets("python3 script.py && cat notes.txt && ls README.md") == []
+
+    def test_empty_command_returns_empty(self):
+        assert gather_command_targets("") == []
+        assert gather_command_targets(None) == []
+
+    def test_out_of_scope_command_target_rejected(self):
+        candidates = gather_command_targets("curl http://out-of-scope-host.com/x")
+        assert candidates == ["out-of-scope-host.com"]
+        assert all(is_target_in_scope(c, ["10.10.10.0/24"]) is False for c in candidates)
