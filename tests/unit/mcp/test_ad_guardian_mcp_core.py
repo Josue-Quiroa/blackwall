@@ -8,24 +8,30 @@ All tests run 100% offline with mocked subprocess calls.
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from mcp_servers import ad_guardian_mcp
 from mcp_servers.ad_guardian_mcp import (
     MAX_GET_FINDING_BYTES,
     MAX_JSON_FILE_BYTES,
     RULE_IDS,
     AdGuardianConfig,
     AdGuardianError,
+    AdGuardianMCPServer,
     AdGuardianService,
     ValidationError,
     build_external_ref,
     validate_live_target,
 )
+from pentestagent.store import set_facts_db_path
 
 DOMAIN_SID = "S-1-5-21-1111111111-2222222222-3333333333"
 AUDIT_ID = "11111111-1111-4111-8111-111111111111"
@@ -632,3 +638,220 @@ class TestAdgListAndGetFindings:
         assert len(encoded) <= MAX_GET_FINDING_BYTES
         assert res["truncated_for_size"] is True
         assert res["has_more"] is True
+
+
+class TestAdGuardianMCPServerInProcess:
+    def test_initialize_notifications_and_tools_list(self, tmp_path: Path) -> None:
+        server = AdGuardianMCPServer(
+            AdGuardianService(AdGuardianConfig(workdir=tmp_path / "work"))
+        )
+
+        init_resp = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        assert init_resp is not None
+        assert init_resp["id"] == 1
+        assert init_resp["result"]["protocolVersion"] == "2025-11-25"
+        assert "tools" in init_resp["result"]["capabilities"]
+        assert init_resp["result"]["serverInfo"]["name"] == "ad-guardian-mcp"
+
+        assert (
+            server.handle_request({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            is None
+        )
+        assert server.handle_request({"jsonrpc": "2.0", "method": "custom/notify"}) is None
+
+        list_resp = server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        assert list_resp is not None
+        names = [t["name"] for t in list_resp["result"]["tools"]]
+        assert names == [
+            "adg_run_audit",
+            "adg_list_findings",
+            "adg_get_finding",
+            "adg_suggest_remediation",
+            "adg_attach_poc",
+        ]
+
+    def test_tools_call_dispatches_all_five_tools_end_to_end(
+        self, tmp_path: Path
+    ) -> None:
+        rem_dir = tmp_path / "remediation"
+        rem_dir.mkdir()
+        rem_bytes = b"#Requires -Version 5.1\nWrite-Host 'Remediate'\n"
+        rb_bytes = b"#Requires -Version 5.1\nWrite-Host 'Rollback'\n"
+        (rem_dir / "remediate_AD-001.ps1").write_bytes(rem_bytes)
+        (rem_dir / "rollback_AD-001.ps1").write_bytes(rb_bytes)
+        rem_sha = hashlib.sha256(rem_bytes).hexdigest()
+        rb_sha = hashlib.sha256(rb_bytes).hexdigest()
+        manifest_bytes = (
+            f"{rem_sha}  remediate_AD-001.ps1\n{rb_sha}  rollback_AD-001.ps1\n"
+        ).encode("utf-8")
+        (rem_dir / "manifest.sha256").write_bytes(manifest_bytes)
+
+        audit = build_sample_audit_result()
+        for f in audit["findings"]:
+            if f["rule_id"] == "AD-001":
+                f["remediation"]["script_sha256"] = rem_sha
+                f["remediation"]["rollback_sha256"] = rb_sha
+        audit["remediation_manifest"]["manifest_sha256"] = hashlib.sha256(
+            manifest_bytes
+        ).hexdigest()
+        audit_path = _write_json(tmp_path / "audit_result.json", audit)
+
+        server = AdGuardianMCPServer(
+            AdGuardianService(AdGuardianConfig(workdir=tmp_path / "work"))
+        )
+        set_facts_db_path(tmp_path / "rpc_facts.db")
+        try:
+            def call(req_id: int, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+                resp = server.handle_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {"name": tool, "arguments": args},
+                    }
+                )
+                assert resp is not None and "result" in resp
+                return json.loads(resp["result"]["content"][0]["text"])
+
+            run_out = call(1, "adg_run_audit", {"audit_result_path": str(audit_path)})
+            assert run_out["audit_id"] == AUDIT_ID
+
+            list_out = call(2, "adg_list_findings", {"status": "fail"})
+            assert list_out["count"] == 4
+
+            obj_id = f"{DOMAIN_SID}-1101"
+            get_out = call(3, "adg_get_finding", {"rule_id": "AD-001", "object_id": obj_id})
+            assert get_out["total_affected"] == 1
+
+            rem_out = call(4, "adg_suggest_remediation", {"rule_id": "AD-001"})
+            assert rem_out["execution_performed"] is False
+            assert rem_out["requires_human_review"] is True
+            assert rem_out["integrity_verified"] is True
+
+            attach_out = call(
+                5,
+                "adg_attach_poc",
+                {
+                    "action": "attach",
+                    "rule_id": "AD-001",
+                    "object_id": obj_id,
+                    "verified": True,
+                    "evidence_cmd": "verify-spn",
+                    "evidence_output": "SPN confirmed",
+                },
+            )
+            assert attach_out["finding"]["verified"] is True
+
+            get_poc_out = call(
+                6,
+                "adg_attach_poc",
+                {"action": "get", "rule_id": "AD-001", "object_id": obj_id},
+            )
+            assert get_poc_out["count"] == 1
+        finally:
+            set_facts_db_path(None)
+
+    def test_jsonrpc_error_paths_and_sanitized_internal_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        service = AdGuardianService(AdGuardianConfig(workdir=tmp_path / "work"))
+        server = AdGuardianMCPServer(service)
+
+        # Unknown method -> -32601
+        r_method = server.handle_request({"jsonrpc": "2.0", "id": 10, "method": "nope"})
+        assert r_method is not None and r_method["error"]["code"] == -32601
+
+        # Missing / non-string tool name -> -32602
+        for bad_params in ({}, {"name": ""}, {"name": 123}):
+            r_name = server.handle_request(
+                {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": bad_params}
+            )
+            assert r_name is not None and r_name["error"]["code"] == -32602
+
+        # Non-dict arguments -> -32000
+        r_args = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {"name": "adg_list_findings", "arguments": ["bad"]},
+            }
+        )
+        assert r_args is not None and r_args["error"]["code"] == -32000
+        assert "JSON object" in r_args["error"]["message"]
+
+        # Unknown tool -> -32000
+        r_unknown = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {"name": "adg_does_not_exist", "arguments": {}},
+            }
+        )
+        assert r_unknown is not None and r_unknown["error"]["code"] == -32000
+        assert "Unknown tool" in r_unknown["error"]["message"]
+
+        # Missing required parameters -> -32000
+        for tool_name, bad_args in (
+            ("adg_get_finding", {}),
+            ("adg_suggest_remediation", {}),
+            ("adg_attach_poc", {"action": "get"}),
+            ("adg_attach_poc", {"rule_id": "AD-001"}),
+        ):
+            r_req = server.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 14,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": bad_args},
+                }
+            )
+            assert r_req is not None and r_req["error"]["code"] == -32000
+            assert "Missing required" in r_req["error"]["message"]
+
+        # Unexpected exception -> -32603 without leaking message or traceback
+        def boom(**kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("secret_internal_trace")
+
+        monkeypatch.setattr(service, "list_findings", boom)
+        r_int = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": {"name": "adg_list_findings", "arguments": {}},
+            }
+        )
+        assert r_int is not None and r_int["error"]["code"] == -32603
+        assert r_int["error"]["message"] == "Internal ad-guardian MCP error"
+        assert "secret_internal_trace" not in json.dumps(r_int)
+        assert "Traceback" not in json.dumps(r_int)
+        captured_err = capsys.readouterr().err
+        assert "RuntimeError" in captured_err
+        assert "secret_internal_trace" not in captured_err
+
+    def test_main_loop_handles_blank_malformed_nondict_and_valid_requests(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_in = io.StringIO(
+            "\n"
+            "{bad json\n"
+            "[1, 2]\n"
+            '{"jsonrpc":"2.0","id":7,"method":"initialize"}\n'
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+        )
+        fake_out = io.StringIO()
+        monkeypatch.setattr(sys, "stdin", fake_in)
+        monkeypatch.setattr(sys, "stdout", fake_out)
+
+        ad_guardian_mcp.main()
+
+        lines = [line for line in fake_out.getvalue().splitlines() if line.strip()]
+        assert len(lines) == 2
+        err_resp = json.loads(lines[0])
+        assert err_resp["error"]["code"] == -32700
+        assert err_resp["error"]["message"] == "Parse error"
+        ok_resp = json.loads(lines[1])
+        assert ok_resp["id"] == 7
+        assert ok_resp["result"]["serverInfo"]["name"] == "ad-guardian-mcp"
