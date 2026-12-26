@@ -1,13 +1,11 @@
 """Tests for pentestagent.workspaces.validation."""
 
-import pytest
 
 from pentestagent.workspaces.validation import (
     gather_candidate_targets,
     gather_command_targets,
     is_target_in_scope,
 )
-
 
 # ---------------------------------------------------------------------------
 # gather_candidate_targets

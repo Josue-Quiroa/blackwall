@@ -1,11 +1,11 @@
 """Tests for pentestagent.tools.executor (ToolExecutor, ExecutionResult)."""
 
 import asyncio
+
 import pytest
 
 from pentestagent.tools.executor import ExecutionResult, ToolExecutor
 from pentestagent.tools.registry import Tool, ToolSchema
-
 
 # ---------------------------------------------------------------------------
 # Helpers

@@ -6,9 +6,8 @@ to reach out-of-scope hosts through edge cases in IP/CIDR comparison logic.
 
 import pytest
 
-from pentestagent.workspaces.validation import is_target_in_scope
 from pentestagent.workspaces.manager import TargetManager, WorkspaceError
-
+from pentestagent.workspaces.validation import is_target_in_scope
 
 # ---------------------------------------------------------------------------
 # IPv4 scope bypass attempts
