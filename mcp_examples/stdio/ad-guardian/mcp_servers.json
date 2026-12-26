@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "ad-guardian": {
-      "command": "python",
-      "args": ["mcp_servers/ad_guardian_mcp.py"],
+      "command": "blackwall-ad-guardian-mcp",
+      "args": [],
       "env": {
         "AD_GUARDIAN_ROOT": "/path/to/ad-guardian"
       },

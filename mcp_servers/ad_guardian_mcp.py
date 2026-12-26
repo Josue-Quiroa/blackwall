@@ -69,6 +69,7 @@ _SEVERITY_ORDER: dict[str, int] = {
 MAX_JSON_FILE_BYTES = 20 * 1024 * 1024  # 20 MB
 MAX_SCRIPT_FILE_BYTES = 512 * 1024  # 512 KB
 MAX_GET_FINDING_BYTES = 256 * 1024  # 256 KB (< 1 MB StdioTransport limit)
+MAX_REMEDIATION_RESPONSE_BYTES = 512 * 1024  # 512 KB serialized wire cap (< 1 MB STDIO)
 MAX_EVIDENCE_FIELD_CHARS = 4000
 MAX_TARGET_LENGTH = 253
 MIN_TIMEOUT_SECONDS = 5
@@ -526,6 +527,32 @@ class CachedAudit:
     source_mode: str
 
 
+def _serialized_tool_response_bytes(payload: dict[str, Any]) -> int:
+    """Measure the exact UTF-8 byte length of a JSON-RPC 2.0 tool response line."""
+    envelope = {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "result": {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        payload, ensure_ascii=False, separators=(",", ":")
+                    ),
+                }
+            ]
+        },
+    }
+    return (
+        len(
+            (
+                json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n"
+            ).encode("utf-8")
+        )
+        + 256
+    )
+
+
 class AdGuardianService:
     """Read-only domain service implementing the 5 ad-guardian MCP tools."""
 
@@ -931,6 +958,7 @@ class AdGuardianService:
             "execution_performed": False,
             "requires_human_review": True,
             "scripts_included": False,
+            "truncated_for_size": False,
             "integrity_verified": False,
         }
 
@@ -997,6 +1025,22 @@ class AdGuardianService:
             base_response["remediate_script_content"] = remediate_content
         if rollback_content is not None:
             base_response["rollback_script_content"] = rollback_content
+
+        if (
+            base_response["scripts_included"]
+            and _serialized_tool_response_bytes(base_response)
+            > MAX_REMEDIATION_RESPONSE_BYTES
+        ):
+            base_response.pop("remediate_script_content", None)
+            base_response.pop("rollback_script_content", None)
+            base_response["scripts_included"] = False
+            base_response["truncated_for_size"] = True
+            base_response["warning"] = (
+                "Verified remediation/rollback script pair exceeded the 512 KB "
+                "serialized STDIO response limit; script bodies omitted. Inspect "
+                "the verified scripts locally in remediation_dir or retry with "
+                "include_scripts=false."
+            )
         return base_response
 
     def attach_poc(
