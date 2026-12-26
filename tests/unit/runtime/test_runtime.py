@@ -1,6 +1,8 @@
 """Tests for pentestagent.runtime.runtime (CommandResult, detect_environment, LocalRuntime)."""
 
-import asyncio
+import sys
+from pathlib import Path
+
 import pytest
 
 from pentestagent.runtime.runtime import (
@@ -10,7 +12,6 @@ from pentestagent.runtime.runtime import (
     ToolInfo,
     detect_environment,
 )
-
 
 # ---------------------------------------------------------------------------
 # CommandResult
@@ -167,9 +168,10 @@ class TestLocalRuntimeExecuteCommand:
     @pytest.mark.asyncio
     async def test_echo_command(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
-        runtime = LocalRuntime()
+        py_exec = Path(sys.executable).as_posix()
+        runtime = LocalRuntime(allow_unsafe_local=True)
         await runtime.start()
-        result = await runtime.execute_command("echo hello")
+        result = await runtime.execute_command(f'{py_exec} -c "print(\'hello\')"')
         assert result.success is True
         assert "hello" in result.stdout
         await runtime.stop()
@@ -177,27 +179,36 @@ class TestLocalRuntimeExecuteCommand:
     @pytest.mark.asyncio
     async def test_exit_code_propagated(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
-        runtime = LocalRuntime()
+        py_exec = Path(sys.executable).as_posix()
+        runtime = LocalRuntime(allow_unsafe_local=True)
         await runtime.start()
-        result = await runtime.execute_command("exit 42", timeout=5)
+        result = await runtime.execute_command(
+            f'{py_exec} -c "import sys; sys.exit(42)"', timeout=5
+        )
         assert result.exit_code == 42
         await runtime.stop()
 
     @pytest.mark.asyncio
     async def test_stderr_captured(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
-        runtime = LocalRuntime()
+        py_exec = Path(sys.executable).as_posix()
+        runtime = LocalRuntime(allow_unsafe_local=True)
         await runtime.start()
-        result = await runtime.execute_command("echo error >&2")
+        result = await runtime.execute_command(
+            f'{py_exec} -c "import sys; sys.stderr.write(\'error\\n\')"'
+        )
         assert "error" in result.stderr or "error" in result.stdout
         await runtime.stop()
 
     @pytest.mark.asyncio
     async def test_timeout_returns_failure(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
-        runtime = LocalRuntime()
+        py_exec = Path(sys.executable).as_posix()
+        runtime = LocalRuntime(allow_unsafe_local=True)
         await runtime.start()
-        result = await runtime.execute_command("sleep 60", timeout=1)
+        result = await runtime.execute_command(
+            f'{py_exec} -c "import time; time.sleep(60)"', timeout=1
+        )
         assert result.exit_code != 0
         assert "timed out" in result.stderr.lower()
         await runtime.stop()
@@ -205,17 +216,21 @@ class TestLocalRuntimeExecuteCommand:
     @pytest.mark.asyncio
     async def test_command_result_type(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
-        runtime = LocalRuntime()
+        py_exec = Path(sys.executable).as_posix()
+        runtime = LocalRuntime(allow_unsafe_local=True)
         await runtime.start()
-        result = await runtime.execute_command("echo test")
+        result = await runtime.execute_command(f'{py_exec} -c "print(\'test\')"')
         assert isinstance(result, CommandResult)
         await runtime.stop()
 
     @pytest.mark.asyncio
     async def test_ansi_codes_stripped(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
-        runtime = LocalRuntime()
+        py_exec = Path(sys.executable).as_posix()
+        runtime = LocalRuntime(allow_unsafe_local=True)
         await runtime.start()
-        result = await runtime.execute_command(r"printf '\033[1;32mGREEN\033[0m'")
+        result = await runtime.execute_command(
+            f'{py_exec} -c "print(\'\\x1b[1;32mGREEN\\x1b[0m\')"'
+        )
         assert "\033[" not in result.stdout
         await runtime.stop()
