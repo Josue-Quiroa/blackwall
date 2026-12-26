@@ -1,250 +1,99 @@
-# PentestAgent — CLAUDE.md
+# Blackwall — CLAUDE.md
 
-## Project overview
+## Project Overview
 
-**PentestAgent** (v0.2.0) is an AI-powered penetration testing framework built in Python.
-It wraps LiteLLM to support any provider (Anthropic, OpenAI, etc.) and exposes a TUI,
-a CLI, and an MCP server interface. The agent can run tools locally or inside a Docker
-sandbox (base or Kali image).
+**Blackwall** (release tag `v0.1.1-blackwall-hardened`; `pyproject.toml` retains upstream `name = "pentestagent"`, `version = "0.2.0"`) is a hardened fork of [`GH05TCREW/pentestagent`](https://github.com/GH05TCREW/pentestagent) for scoped AI-assisted penetration testing and read-only Active Directory posture auditing.
 
-## Tech stack
+It wraps LiteLLM for provider-agnostic LLM access, exposes a Textual TUI, headless CLI, and MCP server interface, and adds fail-closed security, PAYG budget controls, a stdlib SQLite `FactStore`, and the packaged `blackwall-ad-guardian-mcp` STDIO server.
 
-- **Python 3.10+**, packaged with Hatchling (`pyproject.toml`)
-- **LiteLLM** — provider-agnostic LLM wrapper
-- **Textual** — TUI framework (`pentestagent/interface/`)
-- **Typer** — CLI framework
-- **Playwright** — browser tool
-- **MCP (Model Context Protocol)** — both client (consuming external servers) and server
-  (exposing PentestAgent to Claude Desktop / Cursor / etc.)
+## Tech Stack
+
+- **Python `>=3.10`**, packaged with Hatchling (`pyproject.toml` packages `pentestagent` and `mcp_servers`)
+- **LiteLLM** — provider-agnostic LLM wrapper with `reasoning_content` continuity and PAYG `BudgetCircuitBreaker`
+- **SQLite (stdlib `sqlite3`)** — WAL session `FactStore` (`hosts`, `services`, redacted `credentials`, `findings`)
+- **Textual / Rich / argparse** — TUI and CLI (`pentestagent/interface/`)
+- **Playwright** — browser automation tool (gated by `--unsafe-local` in `LocalRuntime`)
+- **MCP (Model Context Protocol)** — client (`MCPManager`) and server (`stdio` default, loopback-only authenticated `sse`), plus `mcp_servers/ad_guardian_mcp.py`
 - **FAISS + sentence-transformers** — optional RAG engine (`pip install -e ".[rag]"`)
 
-## Repository layout
+## Hardened Defaults & Security Invariants
 
-```
+Never weaken these invariants without explicit approval and matching tests:
+
+- **`DockerRuntime` is the default** (`cap_drop=["ALL"]`, `cap_add=[]` unless VPN is configured, `security_opt=["no-new-privileges:true"]`, `pids_limit=256`, shell-free `argv` execution including `copy_to_container()`).
+- **`LocalRuntime` requires explicit opt-in** (`--unsafe-local`, `allow_unsafe_local=True`, or `PENTESTAGENT_UNSAFE_LOCAL=1`). `_check_unsafe_local()` guards `execute_command()`, `browser_action()`, and `proxy_action()`; execution uses `asyncio.create_subprocess_exec` with no shell.
+- **Scope Gate is strictly fail-closed** across `BaseAgent`, `ToolExecutor`, `WorkerPool`, `spawn_child_agent`, and `mcp_tools`. Only local tools are exempt:
+  `EXEMPT_LOCAL_TOOLS = frozenset({"finish", "notes", "record_fact", "query_facts"})`.
+  Never add network, shell, browser, or `adg_*` tools to this set.
+- **MCP HTTP/SSE server is loopback-only and authenticated:** `--type stdio` is the default. `--type sse` enforces `--host 127.0.0.1`, `PENTESTAGENT_MCP_TOKEN >= 32` chars (`hmac.compare_digest`), loopback `Origin` (`403` on mismatch), and issued `active_sessions`. `ToolServer` defaults to `127.0.0.1`.
+- **Crew `WorkerPool` isolation:** Always reuse parent `runtime` (never instantiate `LocalRuntime()` directly) and propagate active `scope`.
+- **PAYG `BudgetCircuitBreaker` is fail-closed:** Unpriced models abort pre-call (`limit_type="unpriced_model"`) when `MAX_COST_USD` is active; unreadable/corrupt ledgers raise `BudgetExceededError(limit_type="ledger_corrupted")`. Keep `save_system_note()` and `notes.json` compatible.
+- **Read-only `ad-guardian` MCP:** 5 bounded tools (`adg_run_audit`, `adg_list_findings`, `adg_get_finding`, `adg_suggest_remediation`, `adg_attach_poc`), zero PowerShell execution (`execution_performed: False`, `requires_human_review: True`), SHA-256 `manifest.sha256` verification, and 512 KB serialized JSON-RPC wire cap.
+
+## Repository Layout
+
+```text
 pentestagent/
-  agents/
-    crew/           # Multi-agent mode: orchestrator + worker pool + shadow graph
-    pa_agent/       # Single-agent implementation
-    state.py        # Shared agent state
-  config/
-    settings.py     # Global Settings dataclass (singleton via get_settings())
-    constants.py    # Model defaults, iteration limits, etc.
-  interface/
-    cli.py          # Typer CLI entry-point
-    notifier.py     # Event bus between agent and UI
-    utils.py        # Shared UI helpers
-  knowledge/
-    graph.py        # ShadowGraph — derives strategic insights from notes
-    indexer.py      # Indexes knowledge sources for RAG
-    rag.py          # FAISS-backed retrieval
-  llm/
-    config.py       # LiteLLM configuration
-    memory.py       # Conversation/token management
-    utils.py        # Streaming helpers
-  mcp/
-    stdio_adapter.py    # STDIO MCP server transport
-    example_adapter.py  # SSE MCP server transport
-  playbooks/
-    base_playbook.py
-    thp3_recon.py / thp3_network.py / thp3_web.py
-  runtime/
-    docker_runtime.py   # Runs tool commands inside Docker
-    tool_server.py      # Local runtime
-  tools/
-    loader.py       # Discovers & dynamically imports tool modules
-    executor.py     # Executes tool calls, tracks tokens
-    token_tracker.py
-    terminal/       # Shell execution tool
-    browser/        # Playwright browser tool
-    web_search/     # Tavily web search (needs TAVILY_API_KEY)
-    notes/          # Persistent findings store → loot/notes.json
-    finish/         # Signals task completion
-  workspaces/       # Workspace isolation helpers
-loot/               # Persisted notes and findings (git-ignored)
-mcp_examples/       # Example MCP configs and adapters
-scripts/            # setup.sh / setup.ps1
-tests/              # pytest suite
+  agents/         # BaseAgent, pa_agent, crew (CrewOrchestrator + WorkerPool), state
+  config/         # Settings singleton and constants
+  interface/      # main.py (argparse CLI), cli.py, initializer.py, tui.py
+  knowledge/      # ShadowGraph, indexer, rag (note: pickle.load deferred), embeddings
+  llm/            # LiteLLM wrapper, budget.py (BudgetCircuitBreaker), memory.py, utils.py
+  mcp/            # MCPManager, StdioTransport, mcp_rag_optimizer.py, server/
+  playbooks/      # thp3_recon, thp3_network, thp3_web, ad_guardian_audit
+  runtime/        # docker_runtime.py, runtime.py (LocalRuntime), tool_server.py
+  store/          # sqlite_store.py (FactStore WAL), report.py (Verified vs Unverified)
+  tools/          # terminal, browser, web_search, notes, facts, finish, mcp_agent
+  workspaces/     # manager.py, utils.py, validation.py (fail-closed scope gate)
+mcp_servers/
+  ad_guardian_mcp.py   # Packaged STDIO server (blackwall-ad-guardian-mcp)
+mcp_examples/
+  stdio/ad-guardian/   # Portable mcp_servers.json example
+docs/                  # architecture, cli-and-configuration, payg-budget, ad-guardian-mcp, testing-and-verification
+tests/                 # unit/, security/, integration/, test_mcp_scaffold.py
 ```
 
-## Configuration
-
-Create `.env` in the project root:
-
-```
-ANTHROPIC_API_KEY=sk-ant-...
-PENTESTAGENT_MODEL=claude-sonnet-4-20250514
-
-# Optional
-TAVILY_API_KEY=...          # web_search tool
-OPENAI_API_KEY=sk-...       # if using OpenAI
-```
-
-Settings are managed by `pentestagent/config/settings.py` (`get_settings()` singleton).
-The MCP external-server config lives in `mcp_servers.json` (Claude Desktop format).
-
-## Running the project
+## Console Scripts & Common Commands
 
 ```bash
-source venv/bin/activate
-pentestagent                    # TUI
-pentestagent -t 192.168.1.1     # TUI with pre-set target
-pentestagent tui --docker       # Use Docker sandbox for tool execution
-pentestagent run -t example.com --playbook thp3_web   # Run a playbook
-pentestagent mcp_server --type stdio   # Expose as MCP server (STDIO)
-pentestagent mcp_server --type sse     # Expose as MCP server (HTTP/SSE, port 8080)
+pentestagent                                     # Launch TUI (DockerRuntime default)
+pentestagent run -t 10.10.0.10 --report auto "Enumerate services"
+pentestagent run -t dc01.corp.local --playbook ad_guardian_audit --facts-db ./loot/facts.db --report auto
+pentestagent run -t 127.0.0.1 --unsafe-local --no-mcp "Check local service"
+pentestagent mcp_server --type stdio             # Default MCP server transport
+pentestagent mcp_server --type sse --host 127.0.0.1 --port 8080 --docker
+blackwall-ad-guardian-mcp                        # Read-only ad-guardian STDIO MCP server
 ```
 
-## PentestAgent as MCP server
+Key flags: `--max-cost-usd`, `--max-steps`, `--pricing-file`, `--budget-ledger`, `--facts-db`, `--no-mcp`, `--unsafe-local`, `--docker`.
 
-PentestAgent can expose itself as an MCP server so any MCP-compatible client
-(Claude Desktop, Cursor, etc.) can drive it programmatically.
+Note: `pentestagent mcp enable` / `disable` currently call an unimplemented `MCPManager.set_enabled(...)` method (pre-existing upstream bug).
 
-### Transports
+## Verification & Development
 
-```bash
-# STDIO — for local clients
-pentestagent mcp_server --type stdio
-pentestagent mcp_server --type stdio --target 192.168.1.1 --scope 192.168.1.0/24 --docker
-
-# SSE (HTTP) — for remote/networked clients (default: 0.0.0.0:8080)
-pentestagent mcp_server --type sse
-pentestagent mcp_server --type sse --host 0.0.0.0 --port 8080 --target 10.0.0.1
-```
-
-### Claude Desktop config (`claude_desktop_config.json`)
-
-```json
-{
-  "mcpServers": {
-    "pentestagent": {
-      "command": "pentestagent",
-      "args": ["mcp_server", "--type", "stdio"]
-    }
-  }
-}
-```
-
-### Tools exposed by the MCP server
-
-| Category | Tools |
-|----------|-------|
-| Status / config | `get_server_status`, `get_config`, `update_config` |
-| Task execution | `run_task` (blocking), `run_task_async` (returns task_id) |
-| Task inspection | `list_tasks`, `get_task_status`, `get_task_result`, `await_tasks` |
-| Task control | `cancel_task` |
-| Tool management | `list_tools`, `enable_tool`, `disable_tool` |
-| Conversation | `get_conversation_history`, `reset_conversation` |
-| Memory | `store_memory`, `retrieve_memory`, `clear_memory` |
-| Observability | `get_logs`, `get_metrics` |
-
-### Async task pattern
-
-```
-run_task_async  task="Enumerate subdomains of example.com"
-run_task_async  task="Run nmap SYN scan on example.com"
-await_tasks     task_ids=["<id1>", "<id2>"]  timeout_seconds=300
-get_task_result task_id="<id1>"
-get_task_result task_id="<id2>"
-```
-
-### `mcp_server` flags
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--type` | *(required)* | `stdio` or `sse` |
-| `--host` | `0.0.0.0` | SSE bind host |
-| `--port` | `8080` | SSE bind port |
-| `--target` | none | Primary pentest target |
-| `--scope` | `[]` | In-scope CIDRs (space-separated) |
-| `--model` | env var | Overrides `PENTESTAGENT_MODEL` |
-| `--docker` | false | Use DockerRuntime |
-| `--no-rag` | false | Skip RAG initialisation |
-| `--no-mcp` | false | Skip external MCP connections |
-
----
-
-## TUI commands (quick reference)
-
-| Command | Description |
-|---------|-------------|
-| `/assist <task>` | Single-shot instruction with tool execution |
-| `/agent <task>` | Autonomous single-agent loop |
-| `/crew <task>` | Multi-agent: orchestrator spawns specialised workers |
-| `/interact <task>` | Guided interactive chat |
-| `/target <host>` | Set target |
-| `/tools` | List available tools |
-| `/notes` | Show saved findings |
-| `/report` | Generate report from session |
-| `/mcp list/add` | Manage MCP servers |
-| `Esc` | Stop running agent |
-
-## Conversation history controls (TUI)
-
-Each user message in the TUI exposes two inline buttons: **rewind** and **fork**.
-
-### Rewind
-
-Clicking **rewind** on a user message opens a confirmation dialog and then truncates the
-conversation back to just before that message — both in the UI and in the agent's
-in-memory history. Use it to retry a query from scratch without saving the discarded path.
-
-### Fork
-
-Clicking **>> fork** on a user message:
-
-1. **Saves** the current full conversation to the conversation store
-   (`ConversationStore`, persisted under the workspaces base directory) and reports
-   the short ID of the saved snapshot.
-2. **Truncates** the conversation to just before the selected message (same as rewind).
-
-This lets you branch off from any point while keeping the original conversation
-retrievable. Typical use-case: try an alternative approach from a given message without
-losing the thread you had so far.
-
-Both controls are implemented in `pentestagent/interface/tui.py` via
-`RewindButton` / `ForkButton` widgets and their corresponding `*ConfirmScreen` modals.
-
-## Key architectural patterns
-
-- **Tool registration**: Tools self-register via `pentestagent/tools/loader.py`. Add a new
-  tool by creating a directory under `pentestagent/tools/<name>/` with an `__init__.py`
-  that registers it with the tool registry.
-- **Modes**: assist → single LLM call; agent → agentic loop; crew → `CrewOrchestrator`
-  manages a `WorkerPool`; interact → streaming chat.
-- **MCP server tools**: `run_task`, `run_task_async`, `await_tasks`, `get_task_result`,
-  `list_tasks`, `cancel_task`, `list_tools`, `enable_tool`, `disable_tool`, `store_memory`,
-  `retrieve_memory`, `get_logs`, `get_metrics`.
-- **Agent self-spawning** (`spawn_mcp_agent`): running agent can spawn child agents as
-  MCP servers over stdio, enabling hierarchical multi-agent workflows.
-- **RAG tool optimizer**: if an MCP server exposes >128 tools, a single
-  `mcp_<server>_rag_optimizer` meta-tool replaces them and retrieves relevant subsets via
-  embedding similarity.
-- **Notes persistence**: findings saved to `loot/notes.json` via the `notes` tool;
-  categories: `credential`, `vulnerability`, `finding`, `artifact`.
-- **ShadowGraph** (crew mode only): builds a knowledge graph from notes to provide
-  strategic context to the orchestrator.
-
-## Development
+Offline checks matching `.github/workflows/tests.yml`:
 
 ```bash
 pip install -e ".[dev]"
-pytest                       # Run tests
-pytest --cov=pentestagent    # With coverage
-black pentestagent           # Format
-ruff check pentestagent      # Lint
+pytest tests/ --tb=short -q
+ruff check pentestagent/ mcp_servers/
+pyright \
+  mcp_servers/ad_guardian_mcp.py \
+  pentestagent/playbooks/ad_guardian_audit.py \
+  pentestagent/store/sqlite_store.py \
+  pentestagent/store/report.py \
+  pentestagent/tools/facts/__init__.py \
+  pentestagent/llm/budget.py \
+  pentestagent/llm/memory.py \
+  pentestagent/llm/utils.py \
+  pentestagent/mcp/mcp_rag_optimizer.py \
+  pentestagent/mcp/server/mcp_tools.py \
+  pentestagent/mcp/server/mcp_transport_streamable_http.py \
+  pentestagent/tools/notes/__init__.py \
+  pentestagent/workspaces/validation.py \
+  pentestagent/runtime/tool_server.py
 ```
 
-Test config: `pytest.ini_options` in `pyproject.toml`, asyncio mode = auto.
+## Legal & Attribution
 
-## Docker
-
-```bash
-docker compose build
-docker compose run --rm pentestagent          # Base image
-docker compose --profile kali run --rm pentestagent-kali   # Kali image
-```
-
-## Legal
-
-Only use against systems you have **explicit written authorisation** to test.
-Unauthorised access is illegal. MIT licence.
+Only use against systems with **explicit written authorization**. Unauthorized access is illegal. MIT License — hardened fork of [`GH05TCREW/pentestagent`](https://github.com/GH05TCREW/pentestagent).

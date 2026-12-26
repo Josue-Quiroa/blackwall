@@ -1,0 +1,183 @@
+# Architecture & Security Model
+
+[← Back to README](../README.md) · [CLI & Configuration](cli-and-configuration.md) · [PAYG Budget](payg-budget.md) · [ad-guardian MCP](ad-guardian-mcp.md)
+
+Blackwall layers fail-closed runtime isolation, scope enforcement, PAYG budget controls, and structured evidence persistence around the upstream `GH05TCREW/pentestagent` agent architecture.
+
+---
+
+## Execution Modes
+
+| Mode | Entry Point | Core Class | Behavior |
+| :--- | :--- | :--- | :--- |
+| **Assist** | TUI `/assist <task>` | `PentestAgentAgent` | Single-turn instruction with tool execution |
+| **Agent** | `pentestagent run` / TUI `/agent <task>` | `BaseAgent` (`pa_agent`) | Autonomous loop up to `--max-loops` (default `30`) |
+| **Crew** | TUI `/crew <task>` / `thp3_*` playbooks | `CrewOrchestrator` + `WorkerPool` | Multi-agent orchestration using `ShadowGraph` context |
+| **Interact** | TUI `/interact <task>` | `PentestAgentAgent` | Guided interactive session with streaming output |
+| **MCP Server** | `pentestagent mcp_server` | `MCPRouter` + `mcp_tool_registry` | Exposes PentestAgent tools over `stdio` (default) or loopback `sse` |
+
+---
+
+## Multi-Agent & Subagent Flow
+
+In Crew mode, `WorkerPool` reuses the parent `runtime` and propagates the active `scope`. Hierarchical child agents spawned via `spawn_mcp_agent` run as STDIO MCP subprocesses with clamped budget limits and a shared SQLite `FactStore`.
+
+```mermaid
+flowchart TD
+    Init["initializer.py / cli.py"] --> Parent["Parent Agent (BaseAgent or CrewOrchestrator)"]
+    Parent --> Pool["WorkerPool (reuses parent runtime + active scope)"]
+    Parent --> Spawn["spawn_mcp_agent (child STDIO MCP subprocess)"]
+    Pool --> W1["Worker 1 (agent-0)"]
+    Pool --> W2["Worker 2 (agent-1)"]
+    Spawn --> Child["Child pentestagent mcp_server --type stdio"]
+    W1 --> Gate["Scope Gate + BudgetCircuitBreaker"]
+    W2 --> Gate
+    Child --> Ledger["Shared JSON Budget Ledger (--budget-ledger)"]
+    Child --> Facts["Shared SQLite FactStore (--facts-db / PENTESTAGENT_FACTS_DB)"]
+    W1 --> Facts
+    W2 --> Facts
+    Parent --> Notes["loot/notes.json (feeds ShadowGraph in Crew mode)"]
+```
+
+---
+
+## Defense-in-Depth Security Layers
+
+| Layer | Module | Hardened Invariant |
+| :--- | :--- | :--- |
+| **Container Runtime** | `pentestagent/runtime/docker_runtime.py` | Default runtime; `cap_drop=["ALL"]`, `cap_add=[]` (adds `NET_ADMIN` only when `vpn_config` is set), `security_opt=["no-new-privileges:true"]`, `pids_limit=256`, `copy_to_container()` uses `PurePosixPath` + `_exec_argv(["mkdir", "-p", "--", dir_path])` |
+| **Compose Profiles** | `docker-compose.yml` | `pentestagent-kali` and `pentestagent-kali-arm64` drop `privileged: true` and `SYS_ADMIN`; apply `cap_drop: [ALL]`, `cap_add: [NET_RAW, NET_ADMIN]`, `security_opt: ["no-new-privileges:true"]` |
+| **Local Opt-In Runtime** | `pentestagent/runtime/runtime.py` | `_check_unsafe_local()` blocks `execute_command()`, `browser_action()`, and `proxy_action()` unless `allow_unsafe_local=True` or `PENTESTAGENT_UNSAFE_LOCAL=1`; shell-free `asyncio.create_subprocess_exec` + `_parse_safe_argv` |
+| **Scope Gate** | `pentestagent/workspaces/validation.py` | `enforce_scope()` fails closed on empty/malformed scopes or out-of-scope targets; inspects structured target keys (`gather_candidate_targets`) and free-text commands (`gather_command_targets`) |
+| **MCP HTTP/SSE Auth** | `pentestagent/mcp/server/mcp_transport_streamable_http.py` | `validate_http_bind_host()` allows only `127.0.0.1`; `resolve_mcp_auth_token()` requires `PENTESTAGENT_MCP_TOKEN >= 32` chars (`hmac.compare_digest`); loopback `Origin` returns `403` on mismatch; unissued sessions rejected |
+| **Local Tool Server** | `pentestagent/runtime/tool_server.py` | Defaults bind host to `127.0.0.1` |
+
+### Exempt Local Tools
+
+Only strictly local session tools bypass `enforce_scope()`. No shell, browser, network, or `adg_*` tools are exempt.
+
+```python
+EXEMPT_LOCAL_TOOLS: frozenset[str] = frozenset(
+    {"finish", "notes", "record_fact", "query_facts"}
+)
+```
+
+---
+
+## SQLite Session Fact Store (`FactStore`)
+
+Blackwall adds a zero-dependency persistence layer in `pentestagent/store/sqlite_store.py` using Python stdlib `sqlite3`. It complements `loot/notes.json` without replacing `notes.json`, `token_tracker.py`, or `conversation_store.py`.
+
+- **Concurrency & Windows safety:** Configures `PRAGMA busy_timeout=5000`, `journal_mode=WAL`, `foreign_keys=ON`, `BEGIN IMMEDIATE` write transactions, and explicit `conn.close()` on every operation.
+- **Injection safety:** Uses 100% parameterized SQL statements.
+- **DB path precedence:** `--facts-db` > `PENTESTAGENT_FACTS_DB` > `loot/facts.db`. Automatically propagated to `spawn_mcp_agent` children and external STDIO MCP servers via `MCPManager`.
+- **Automatic redaction:** `sanitize_secret_ref()` redacts raw secrets (private keys, JWTs, `sk-*`, `ghp_*`, `AKIA*`, NTLM `LM:NT` pairs, long hex strings) at write time and again at report render time.
+
+### Schema (`schema_meta` v1)
+
+| Table | Key Columns & Constraints | Purpose |
+| :--- | :--- | :--- |
+| **`schema_meta`** | `key PRIMARY KEY`, `value`, `updated_at` | Tracks schema version (`"1"`) |
+| **`hosts`** | `id`, `ip_or_host UNIQUE`, `os`, `scope_tag`, `discovered_at` | Discovered targets per session |
+| **`services`** | `id`, `host_id FK CASCADE`, `port (1..65535)`, `proto`, `service`, `version`, `banner`, `UNIQUE(host_id, port, proto)` | Exposed network services |
+| **`credentials`** | `id`, `username`, `secret_type`, `secret_ref_or_redacted`, `source`, `valid`, `discovered_at` | Redacted references only (`password`, `ntlm`, `kerberos`, `token`, `key`) |
+| **`findings`** | `id`, `external_ref` (partial unique index), `title`, `severity`, `target`, `status`, `verified`, `evidence_cmd`, `evidence_output`, `source_tool`, `created_at` | Findings linked to tools such as `ad-guardian` |
+
+### Deterministic Report Separation
+
+`pentestagent/store/report.py` enforces two render-time invariants for both CLI `--report` and TUI `/report`:
+
+- **`## Verified Findings`:** Includes only rows where `verified=True` **and** at least one of `evidence_cmd` or `evidence_output` is non-empty.
+- **`## Unverified Findings / Hypotheses`:** Holds all remaining findings; rows flagged `verified=True` without evidence are explicitly demoted.
+
+---
+
+## Known Limitations
+
+These items are documented directly from static inspection of the current codebase:
+
+- **`Dockerfile` vs CI Python version:** `Dockerfile` builds from `python:3.14-slim`, whereas `pyproject.toml` classifiers and `.github/workflows/tests.yml` validate Python `3.10–3.12`.
+- **Deferred `pickle.load()` in RAG:** `pentestagent/knowledge/rag.py` still calls `pickle.load()` inside `load_index()` when loading workspace indexes (pre-existing upstream `HIGH-4`, intentionally deferred to a dedicated branch).
+- **Unimplemented `MCPManager.set_enabled`:** `pentestagent mcp enable` and `pentestagent mcp disable` in `pentestagent/interface/main.py` call `manager.set_enabled(...)`, which does not exist on `MCPManager` (pre-existing upstream bug).
+- **Package version vs release tag:** `pyproject.toml` retains upstream metadata (`name = "pentestagent"`, `version = "0.2.0"`), while Blackwall releases are tagged `v0.1.1-blackwall-hardened`.
+- **Pending live validation:** Docker daemon execution, real LLM provider sessions, interactive TUI flows, and live `ad-guardian` engine runs are pending manual verification — see [Live Validation Checklist](testing-and-verification.md#live-validation-checklist).
+
+<details>
+<summary>Full Module Layout (pentestagent/ & mcp_servers/)</summary>
+
+```text
+pentestagent/
+├── __init__.py
+├── __main__.py
+├── agents/
+│   ├── base_agent.py        # Core loop, reasoning_content, scope gate, budget cutoff
+│   ├── state.py             # AgentState and AgentStateManager
+│   ├── pa_agent/            # Single-agent implementation
+│   ├── crew/                # CrewOrchestrator, WorkerPool, models
+│   └── prompts/             # System prompt modules
+├── config/
+│   ├── constants.py         # Defaults, env loaders, iteration limits
+│   └── settings.py          # Settings singleton (get_settings())
+├── interface/
+│   ├── main.py              # argparse CLI entry point
+│   ├── cli.py               # Headless runner and Markdown report writer
+│   ├── initializer.py       # Shared component bootstrap (TUI + MCP server)
+│   ├── tui.py               # Textual UI with rewind/fork and /report
+│   ├── notifier.py          # Event bus
+│   └── utils.py             # Shared UI helpers
+├── knowledge/
+│   ├── graph.py             # ShadowGraph (Crew strategic context)
+│   ├── indexer.py           # Knowledge source indexer
+│   ├── rag.py               # FAISS retrieval (note: pickle.load deferred)
+│   └── embeddings.py        # Local/OpenAI embedding helpers
+├── llm/
+│   ├── budget.py            # BudgetCircuitBreaker, NanoGPT rates, cross-process ledger
+│   ├── config.py            # ModelConfig
+│   ├── llm.py               # LiteLLM wrapper, streaming usage, reasoning_content
+│   ├── memory.py            # ConversationMemory with cached summaries & offline fallback
+│   └── utils.py             # Token counting helpers
+├── mcp/
+│   ├── manager.py           # MCPManager (propagates PENTESTAGENT_FACTS_DB)
+│   ├── transport.py         # StdioTransport with LimitOverrunError/ValueError guards
+│   ├── mcp_rag_optimizer.py # Optional/lazy optimizer (auto-disabled <= 40 tools)
+│   ├── tools.py             # MCP tool wrappers
+│   ├── stdio_adapter.py     # STDIO server adapter
+│   ├── example_adapter.py   # SSE adapter example
+│   └── server/              # MCPRouter, mcp_tools, stdio & streamable HTTP transports
+├── playbooks/
+│   ├── __init__.py          # Dynamic playbook discovery
+│   ├── base_playbook.py     # BasePlaybook and Phase dataclasses
+│   ├── thp3_recon.py        # Red Team Reconnaissance (crew)
+│   ├── thp3_network.py      # Network Compromise & Lateral Movement (crew)
+│   ├── thp3_web.py          # Web Application Exploitation (crew)
+│   └── ad_guardian_audit.py # Read-only AD audit playbook (agent, max_loops=40)
+├── runtime/
+│   ├── docker_runtime.py    # Hardened default DockerRuntime
+│   ├── runtime.py           # Opt-in shell-free LocalRuntime
+│   └── tool_server.py       # Loopback-default ToolServer
+├── store/
+│   ├── sqlite_store.py      # Stdlib SQLite WAL FactStore & secret redaction
+│   └── report.py            # Verified vs Unverified Markdown renderer
+├── tools/
+│   ├── loader.py            # Dynamic tool discovery
+│   ├── registry.py          # Tool & ToolSchema registration
+│   ├── executor.py          # Scope-checked tool execution
+│   ├── mcp_agent.py         # spawn_mcp_agent (propagates ledger & facts DB)
+│   ├── token_tracker.py     # Token usage diagnostics
+│   ├── terminal/            # Command execution tool
+│   ├── browser/             # Playwright browser tool
+│   ├── web_search/          # Tavily web search tool
+│   ├── notes/               # loot/notes.json persistence & save_system_note
+│   ├── facts/               # record_fact & query_facts SQLite tools
+│   └── finish/              # Completion & plan tracking tool
+└── workspaces/
+    ├── manager.py           # Workspace lifecycle & target storage
+    ├── utils.py             # Export/import & knowledge resolution
+    └── validation.py        # Fail-closed scope gate & EXEMPT_LOCAL_TOOLS
+
+mcp_servers/
+├── __init__.py
+└── ad_guardian_mcp.py       # Read-only AD-Guardian STDIO JSON-RPC 2.0 server
+```
+
+</details>

@@ -1,158 +1,225 @@
+<div align="center">
+
 # Blackwall
 
-**Hardened fork of [`GH05TCREW/pentestagent`](https://github.com/GH05TCREW/pentestagent)** for scoped AI-assisted penetration testing and read-only Active Directory posture auditing.
+**Hardened fork of [`GH05TCREW/pentestagent`](https://github.com/GH05TCREW/pentestagent) for scoped AI-assisted penetration testing and read-only Active Directory posture auditing.**
 
-[![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/) [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE.txt) [![Release](https://img.shields.io/badge/Release-v0.1.1--blackwall--hardened-orange.svg)](https://github.com/Josue-Quiroa/blackwall/releases/tag/v0.1.1-blackwall-hardened) [![MCP](https://img.shields.io/badge/MCP-Compatible-purple.svg)](https://github.com/Josue-Quiroa/blackwall)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg?style=flat-square)](https://www.python.org/)
+[![License](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE.txt)
+[![Release](https://img.shields.io/badge/Release-v0.1.1--blackwall--hardened-orange.svg?style=flat-square)](https://github.com/Josue-Quiroa/blackwall/releases/tag/v0.1.1-blackwall-hardened)
+[![Status](https://img.shields.io/badge/Status-Alpha%20%28Offline--Verified%29-yellow.svg?style=flat-square)](docs/testing-and-verification.md#live-validation-checklist)
+[![Tests](https://img.shields.io/badge/Tests-1%2C049%20Offline%20Passing-brightgreen.svg?style=flat-square)](docs/testing-and-verification.md)
+[![MCP](https://img.shields.io/badge/MCP-Compatible-purple.svg?style=flat-square)](docs/ad-guardian-mcp.md)
 
-Blackwall preserves the core agent/crew/TUI architecture of upstream PentestAgent while adding defense-in-depth runtime isolation, hard pay-as-you-go (PAYG) budget controls, a structured SQLite session fact store, and a read-only `ad-guardian` STDIO MCP integration.
+[Why Blackwall](#why-blackwall) · [Architecture](#architecture) · [Quick Start](#requirements--quick-start) · [Status](#capability--verification-status) · [Known Limitations](#known-limitations) · [Documentation](#documentation)
 
-> **Upstream attribution:** Originally based on [`GH05TCREW/pentestagent`](https://github.com/GH05TCREW/pentestagent) (MIT License). See [CHANGELOG.md](CHANGELOG.md) for all Blackwall hardening milestones.
+</div>
+
+> [!WARNING]
+> **Alpha — pending live end-to-end validation.** Security controls, budget accounting, SQLite persistence, and the `ad-guardian` MCP integration are verified by **1,049 offline unit and security tests** using mocked runtimes and LLM responses. Live end-to-end validation against a running Docker daemon, real LLM APIs, and an Active Directory lab has not yet been executed — see the [Live Validation Checklist](docs/testing-and-verification.md#live-validation-checklist).
 
 ---
 
-## Security Hardening & Runtime Isolation
+## Why Blackwall
 
-- **`DockerRuntime` by default:** Runs tool execution inside a hardened container (`cap_drop=["ALL"]`, `cap_add=[]` unless VPN is configured, `security_opt=["no-new-privileges:true"]`, `pids_limit=256`, shell-free `argv` execution including `copy_to_container()` via `PurePosixPath` + `_exec_argv(["mkdir", "-p", "--", dir_path])`).
-- **Explicit `--unsafe-local` opt-in:** `LocalRuntime` removes shell execution (`create_subprocess_exec` + safe argv parsing, native `cwd`) and blocks `execute_command()`, `browser_action()`, and `proxy_action()` fail-closed unless `--unsafe-local` / `allow_unsafe_local=True` / `PENTESTAGENT_UNSAFE_LOCAL=1` is set (warns once).
-- **Hardened `docker-compose.yml`:** `pentestagent-kali` and `pentestagent-kali-arm64` drop `privileged: true` and `SYS_ADMIN`, applying `cap_drop: [ALL]`, `cap_add: [NET_RAW, NET_ADMIN]`, and `security_opt: ["no-new-privileges:true"]`.
-- **Crew `WorkerPool` isolation:** Reuses the configured parent `runtime` (no hardcoded `LocalRuntime()` fallback and no premature parent runtime teardown) and propagates the active `scope` to workers.
-- **Fail-closed scope gate:** Enforced across `BaseAgent`, `ToolExecutor`, `spawn_child_agent`, and `mcp_tools`. Only strictly local session tools are exempt (`EXEMPT_LOCAL_TOOLS = frozenset({"finish", "notes", "record_fact", "query_facts"})`). No `adg_*`, network, or shell tools are exempt.
-- **Authenticated MCP HTTP/SSE server:** `stdio` and `127.0.0.1` loopback bind by default; HTTP/SSE enforces `PENTESTAGENT_MCP_TOKEN >= 32` chars (`hmac.compare_digest`), loopback `Origin` validation (403, rejects `null`), and issued `active_sessions` (400/404). `ToolServer` defaults to `127.0.0.1`.
+Blackwall preserves the TUI, CLI, multi-agent Crew, and MCP architecture of upstream `GH05TCREW/pentestagent` while replacing permissive defaults with fail-closed guardrails.
 
-## PAYG Cost Controls & Budget Circuit Breaker
+| Area | Upstream Baseline | Blackwall Hardening & Additions |
+| :--- | :--- | :--- |
+| **Runtime Isolation** | Local execution and privileged Kali Compose profiles | **`DockerRuntime` by default** (`cap_drop=["ALL"]`, `no-new-privileges:true`, `pids_limit=256`); shell-free `LocalRuntime` blocked unless `--unsafe-local` |
+| **Scope Enforcement** | Optional or partial target checks | **Fail-closed Scope Gate** across `BaseAgent`, `ToolExecutor`, `WorkerPool`, subagents, and MCP; only 4 local tools exempt |
+| **PAYG Cost Controls** | Soft token diagnostics only | **`BudgetCircuitBreaker`** (`--max-cost-usd`, `--max-steps`), 9 built-in NanoGPT rates, `unpriced_model` abort, streaming billing, fail-closed ledger |
+| **Persistence & Reporting** | Flat JSON notes (`loot/notes.json`) | **SQLite `FactStore` (WAL)** for `hosts`, `services`, redacted `credentials`, and `findings`, strictly separating verified vs unverified entries |
+| **Active Directory Audit** | Blind LLM-driven enumeration | **`blackwall-ad-guardian-mcp`** STDIO server: 5 bounded read-only tools, `AD-001`..`AD-008` parity, SHA-256 verified HITL PowerShell scripts |
+| **MCP HTTP/SSE Server** | Open bind defaults | **`stdio` default**; HTTP/SSE locked to `127.0.0.1`, `PENTESTAGENT_MCP_TOKEN >= 32` chars, loopback `Origin` check, issued `active_sessions` |
 
-- **Hard limits (CLI > env):** `--max-cost-usd` (`MAX_COST_USD`), `--max-steps` (`MAX_STEPS`), `--pricing-file` (`PENTESTAGENT_PRICING_FILE`), and `--budget-ledger` (`PENTESTAGENT_BUDGET_LEDGER`), with fail-closed validation on invalid/non-positive/non-finite inputs.
-- **Built-in NanoGPT pricing:** 9 built-in NanoGPT rates matched case-insensitively with or without the `openai/` prefix, plus glob overrides via `PENTESTAGENT_MODEL_PRICING_JSON` or `PENTESTAGENT_PRICING_FILE`.
-- **Pre-call `unpriced_model` abort:** Blocks unpriced models before issuing LLM requests when `MAX_COST_USD` is active, with zero extra retries or summaries.
-- **Streaming usage accounting:** `generate_stream()` requests `stream_options={"include_usage": True}` for non-Anthropic providers (retrying once without it if rejected), captures real `usage` chunks cleanly (including `choices=[]`), and falls back to offline `ConversationMemory.get_total_tokens()` estimation when providers omit usage.
-- **Fail-closed cross-process ledger:** Thread- and OS-locked (`msvcrt` / `fcntl`) atomic `os.replace()` JSON ledger shared across parent and child agents. Existing unreadable or corrupted ledgers raise `BudgetExceededError(limit_type="ledger_corrupted")` without resetting cumulative spend or overwriting the file.
-- **Subagent safety & clean stops:** Child limits are clamped to remaining parent budget, reconciliation is deduplicated via `record_id`, traces/ledger/checkpoint notes use an allowlist with zero secret leakage, and `save_system_note()` records `budget_circuit_breaker_stop` before exiting cleanly.
-- **Optional MCP RAG optimizer:** Automatically disabled when `<= 40` tools or unconfigured, lazy at startup, with deterministic keyword fallback at runtime.
+---
 
-## Structured SQLite Session Fact Store (`FactStore`)
+## Architecture
 
-- **Engine:** Stdlib `sqlite3` (`pentestagent/store/sqlite_store.py`) with `WAL`, `busy_timeout=5000`, `foreign_keys=ON`, `BEGIN IMMEDIATE` write transactions, explicit `conn.close()` for Windows safety, and 100% parameterized SQL.
-- **Schema (`schema_meta` v1):** `hosts`, `services` (FK cascade), `credentials`, and `findings` (with partial unique index on `external_ref`).
-- **Built-in local tools:** `record_fact` and `query_facts` (`pentestagent/tools/facts/`).
-- **DB propagation:** Precedence `--facts-db` > `PENTESTAGENT_FACTS_DB` > `loot/facts.db`, automatically propagated to `spawn_mcp_agent` children and STDIO MCP servers (`MCPManager._connect_server()`).
-- **Credential redaction & reports:** Automatic `sanitize_secret_ref()` redaction on credential writes, error paths, and renders. Both CLI `--report` and TUI `/report` strictly separate `## Verified Findings` (`verified=True` plus non-empty `evidence_cmd` or `evidence_output`) from `## Unverified Findings / Hypotheses`.
+Every entrypoint enforces fail-closed runtime, scope, budget, and transport checks before invoking tools or external LLM APIs.
 
-## Read-Only `ad-guardian` STDIO MCP & AD Playbook
+```mermaid
+flowchart TD
+    Entry["<b>Entrypoints</b><br/>pentestagent (TUI / run / mcp_server)"] --> Loop["<b>Execution Loop</b><br/>BaseAgent or CrewOrchestrator + WorkerPool"]
 
-- **Portable entry point:** `blackwall-ad-guardian-mcp` (`mcp_servers.ad_guardian_mcp:main`), packaged with `hatchling` alongside `pentestagent` with zero extra runtime dependencies.
-- **5 bounded tools (none in `EXEMPT_LOCAL_TOOLS`):** `adg_run_audit`, `adg_list_findings`, `adg_get_finding`, `adg_suggest_remediation`, and `adg_attach_poc`.
-- **Parity & integrity:** Schema v1.0.0 parity for rules `AD-001`..`AD-008`, strict `target` allowlist (anti-parameter injection), `subprocess.run(..., shell=False, timeout=...)`, and fail-closed `manifest.sha256` + `hmac.compare_digest` SHA-256 verification with containment/symlink checks.
-- **Human-in-the-loop (HITL) remediation:** Never executes PowerShell scripts (`execution_performed: False`, `requires_human_review: True`). Enforces a 512 KB serialized JSON-RPC wire cap on remediation script pairs (omitting script bodies with `truncated_for_size: True` when exceeded) and wraps `asyncio.LimitOverrunError`/`ValueError` cleanly in `StdioTransport.send()`.
-- **Canonical PoC promotion:** `adg_attach_poc` stores/promotes findings in the shared SQLite `FactStore` under `external_ref = adg:<domain_sid>:<rule_id>[:<object_id>]`.
-- **Example config & playbook:** See [mcp_examples/stdio/ad-guardian/mcp_servers.json](mcp_examples/stdio/ad-guardian/mcp_servers.json) and run with `--playbook ad_guardian_audit` (use `--no-mcp` to skip connecting configured MCP servers).
+    subgraph Guardrails
+        Startup["<b>Startup Guards</b><br/>Docker default · Budget · SSE auth · FactStore"]
+        Budget["<b>PAYG BudgetCircuitBreaker</b><br/>Pre/post-call · Cross-process ledger"]
+        Scope["<b>Fail-Closed Scope Gate</b><br/>Exempt: finish, notes, record_fact, query_facts"]
+    end
 
-```json
-{
-  "mcpServers": {
-    "ad-guardian": {
-      "command": "blackwall-ad-guardian-mcp",
-      "args": [],
-      "env": {
-        "AD_GUARDIAN_ROOT": "/path/to/ad-guardian"
-      }
-    }
-  }
-}
+    Entry --> Startup
+    Startup --> Loop
+    Loop --> Budget
+    Loop --> Scope
+    Budget --> LLM["<b>LiteLLM Provider Layer</b><br/>Cached memory · Offline tiktoken fallback"]
+
+    subgraph Execution["Execution Runtimes"]
+        Docker["<b>DockerRuntime (Default)</b><br/>Hardened container · argv execution"]
+        Local["<b>LocalRuntime (Opt-In)</b><br/>--unsafe-local · Shell-free argv"]
+        ExtMCP["<b>External MCP</b><br/>blackwall-ad-guardian-mcp (STDIO)"]
+    end
+
+    Scope --> Docker
+    Scope --> Local
+    Scope --> ExtMCP
+
+    subgraph Storage["Persistence & Reporting"]
+        Store["<b>SQLite FactStore (WAL)</b><br/>+ loot/notes.json"]
+        Report["<b>Markdown Report</b><br/>Verified Findings vs Unverified Hypotheses"]
+    end
+
+    Docker --> Store
+    Local --> Store
+    ExtMCP --> Store
+    Store --> Report
 ```
 
-## Quick Start
+For multi-agent Crew flows, `spawn_mcp_agent` propagation, and security layer details, see [docs/architecture.md](docs/architecture.md).
 
-### Install
+---
+
+## Requirements & Quick Start
+
+- **Python:** `>=3.10` (CI tests `3.10`, `3.11`, and `3.12` on Ubuntu, plus `3.12` on Windows).
+- **Container runtime:** Docker is required for the default `DockerRuntime` sandbox.
+- **LLM credentials:** At least one provider key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY`) and `PENTESTAGENT_MODEL`.
+- **Optional AD integration:** An external `ad-guardian` checkout referenced by `AD_GUARDIAN_ROOT` when running the `ad_guardian_audit` playbook.
+
+> [!NOTE]
+> The commands below are derived statically from `pentestagent/interface/main.py`, `pyproject.toml`, and `.github/workflows/tests.yml`. They have not yet been smoke-tested against a live Docker daemon, live LLM provider, or Active Directory domain controller.
+
+### 1. Install
 
 ```bash
 git clone https://github.com/Josue-Quiroa/blackwall.git
 cd blackwall
 
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1   # Windows
-source .venv/bin/activate      # Linux/macOS
-
+source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-### Configure
+On Windows PowerShell, activate the environment with `.\.venv\Scripts\Activate.ps1`.
 
-Copy `.env.example` to `.env` and set your provider credentials and optional guardrails:
+### 2. Configure `.env`
 
-```bash
+Copy `.env.example` to `.env` and set your model, API key, and optional PAYG caps:
+
+```env
 OPENAI_API_KEY=your-key
-OPENAI_API_BASE=https://relay.example/v1   # optional OpenAI-compatible relay
+OPENAI_API_BASE=https://relay.example/v1
 PENTESTAGENT_MODEL=openai/z-ai/glm-5.3-flash-cybersecurity
 MAX_COST_USD=1.00
 MAX_STEPS=40
 ```
 
-### Run CLI, TUI & MCP Server
+### 3. Run
 
 ```bash
-# TUI (DockerRuntime default)
+# Interactive TUI (DockerRuntime default)
 pentestagent -t 10.10.0.10
 
-# Non-interactive run with budget, SQLite facts DB, and report
+# Non-interactive run with budget caps, SQLite FactStore, and Markdown report
 pentestagent run -t 10.10.0.10 \
   --max-cost-usd 1.00 --max-steps 40 \
   --facts-db ./loot/facts.db --report auto \
   "Enumerate and verify exposed services"
 
-# Read-only Active Directory playbook via ad-guardian MCP
+# Read-only Active Directory posture audit via ad-guardian MCP
 pentestagent run -t dc01.corp.local --playbook ad_guardian_audit \
   --facts-db ./loot/facts.db --report auto
 
 # Explicit unsafe local opt-in (trusted targets only)
 pentestagent run -t 127.0.0.1 --unsafe-local --no-mcp "Check local service"
 
-# Authenticated MCP HTTP/SSE server (loopback bind + >=32-char token)
+# Authenticated MCP HTTP/SSE server (loopback only, >=32-char token)
 PENTESTAGENT_MCP_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')" \
 pentestagent mcp_server --type sse --host 127.0.0.1 --port 8080 --docker
 ```
 
-### Docker Compose
-
-```bash
-docker compose build
-docker compose run --rm pentestagent
-
-# Hardened Kali profile (no privileged mode, no SYS_ADMIN)
-docker compose --profile kali build
-docker compose --profile kali run --rm pentestagent-kali
-```
-
-### Offline Verification Suite
+### 4. Verify Offline
 
 ```bash
 pytest tests/ --tb=short -q
 ruff check pentestagent/ mcp_servers/
 ```
 
-## Project Structure
+---
+
+## Capability & Verification Status
+
+| Subsystem | Verification State | Notes |
+| :--- | :--- | :--- |
+| **`DockerRuntime` & Compose hardening** | 🟡 Offline-Verified (Live Pending) | Unit/security tests pass; live daemon smoke test pending |
+| **`LocalRuntime` opt-in & Scope Gate** | 🟢 Verified (Self-Contained) | `shell`-free `argv` execution, fail-closed `browser_action`/`proxy_action` and scope checks |
+| **MCP HTTP/SSE auth & loopback bind** | 🟡 Offline-Verified (Live Pending) | Token/Origin/session rules tested offline; live client test pending |
+| **PAYG `BudgetCircuitBreaker` & ledger** | 🟡 Offline-Verified (Live Pending) | NanoGPT rates, streaming usage, and corrupt-ledger fail-closed tested with mocks |
+| **SQLite `FactStore` & Markdown reports** | 🟢 Verified (Self-Contained) | WAL concurrency, redaction, and Verified/Unverified split tested on Windows and Ubuntu |
+| **`blackwall-ad-guardian-mcp` & playbook** | 🟡 Offline-Verified (Live Pending) | Schema v1.0.0, SHA-256 verification, and 512 KB cap tested offline; live engine test pending |
+| **Interactive TUI & live LLM sessions** | 🔴 Pending Live Validation | Requires real terminal and provider API credentials |
+
+---
+
+## Known Limitations
+
+- **Base image vs CI Python version:** `Dockerfile` uses `python:3.14-slim`, while `pyproject.toml` and `.github/workflows/tests.yml` target Python `3.10–3.12`.
+- **Deferred upstream pickle loading:** `pentestagent/knowledge/rag.py` still calls `pickle.load()` in `load_index()` (deferred to a dedicated branch).
+- **Broken `mcp enable` / `disable` subcommands:** `pentestagent/interface/main.py` calls `manager.set_enabled(...)`, which is not implemented on `MCPManager`.
+- **Version metadata drift:** `pyproject.toml` retains upstream `name = "pentestagent"` and `version = "0.2.0"`, while Blackwall releases are tagged `v0.1.1-blackwall-hardened`.
+
+See [docs/architecture.md#known-limitations](docs/architecture.md#known-limitations) for full context.
+
+---
+
+## Documentation
+
+| Document | Contents |
+| :--- | :--- |
+| [Architecture & Security](docs/architecture.md) | Execution modes, Crew/subagent flow, defense-in-depth layers, `FactStore` schema, known limitations |
+| [CLI & Configuration](docs/cli-and-configuration.md) | All `pentestagent` subcommands, flags, TUI commands, playbooks, tools, `.env` vars, Docker Compose |
+| [PAYG Budget Controls](docs/payg-budget.md) | `BudgetCircuitBreaker`, 9 built-in NanoGPT rates, custom pricing overrides, streaming billing, ledger |
+| [ad-guardian MCP Integration](docs/ad-guardian-mcp.md) | 5 bounded read-only AD tools, `AD-001`..`AD-008` table, SHA-256 HITL rules, `ad_guardian_audit` playbook |
+| [Testing & Verification](docs/testing-and-verification.md) | Offline test commands, CI matrix, security suite map, and live validation checklist |
+| [CHANGELOG.md](CHANGELOG.md) | Hardening release history (`v0.1.0` and `v0.1.1-blackwall-hardened`) |
+| [CLAUDE.md](CLAUDE.md) | Contributor and AI assistant reference with hardened Blackwall defaults |
+
+<details>
+<summary>Repository Structure</summary>
 
 ```text
-pentestagent/
-  agents/         # Base agent, crew orchestrator, hardened WorkerPool
-  config/         # Settings and constants
-  interface/      # TUI and CLI (--unsafe-local, --max-cost-usd, --facts-db, --no-mcp)
-  knowledge/      # RAG system and shadow graph
-  llm/            # LiteLLM wrapper, PAYG BudgetCircuitBreaker, offline memory fallback
-  mcp/            # MCP client, STDIO transport, authenticated HTTP/SSE server
-  playbooks/      # Built-in playbooks including ad_guardian_audit
-  runtime/        # Hardened DockerRuntime default and opt-in LocalRuntime
-  store/          # SQLite WAL FactStore and Verified/Unverified Markdown reporter
-  tools/          # Built-in tools (terminal, notes, facts, spawn_mcp_agent)
-mcp_servers/
-  ad_guardian_mcp.py   # Read-only ad-guardian STDIO MCP server (blackwall-ad-guardian-mcp)
-mcp_examples/
-  stdio/ad-guardian/   # Portable STDIO mcp_servers.json example
+blackwall/
+├── pentestagent/
+│   ├── agents/         # BaseAgent, CrewOrchestrator, hardened WorkerPool, state
+│   ├── config/         # Settings dataclass and environment constants
+│   ├── interface/      # CLI (main.py, cli.py), shared initializer.py, Textual TUI
+│   ├── knowledge/      # Optional RAG engine, embeddings, and ShadowGraph
+│   ├── llm/            # LiteLLM wrapper, BudgetCircuitBreaker, cached memory
+│   ├── mcp/            # MCP client, STDIO transport, authenticated HTTP/SSE server
+│   ├── playbooks/      # thp3_recon, thp3_network, thp3_web, ad_guardian_audit
+│   ├── runtime/        # Hardened DockerRuntime default, opt-in LocalRuntime, ToolServer
+│   ├── store/          # Stdlib SQLite WAL FactStore and Verified/Unverified reporter
+│   ├── tools/          # terminal, browser, web_search, notes, facts, finish, mcp_agent
+│   └── workspaces/     # Workspace management and fail-closed scope validation
+├── mcp_servers/
+│   └── ad_guardian_mcp.py   # Packaged STDIO server (blackwall-ad-guardian-mcp)
+├── mcp_examples/
+│   └── stdio/ad-guardian/   # Portable mcp_servers.json example
+├── scripts/                 # setup.sh, setup.ps1, run.sh
+├── tests/                   # unit/, security/, integration/, test_mcp_scaffold.py
+├── .github/workflows/       # tests.yml (Ubuntu 3.10-3.12 + Windows 3.12) and docker.yml
+├── Dockerfile               # Base image (python:3.14-slim)
+├── Dockerfile.kali          # Kali Linux image
+└── docker-compose.yml       # Hardened base, kali, and kali-arm64 services
 ```
 
-## Legal
+</details>
 
-Only use against systems you have explicit authorization to test. Unauthorized access is illegal.
+---
 
-## License
+## Legal & License
 
-MIT — hardened fork of [`GH05TCREW/pentestagent`](https://github.com/GH05TCREW/pentestagent).
+Use Blackwall **only** against systems for which you have explicit written authorization. Unauthorized access is illegal.
+
+Licensed under the [MIT License](LICENSE.txt). Originally forked from [`GH05TCREW/pentestagent`](https://github.com/GH05TCREW/pentestagent).
