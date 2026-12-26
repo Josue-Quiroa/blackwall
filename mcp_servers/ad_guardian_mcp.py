@@ -20,17 +20,24 @@ Security invariants:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 RULE_IDS: tuple[str, ...] = (
     "AD-001",
@@ -59,6 +66,7 @@ _SEVERITY_ORDER: dict[str, int] = {
 }
 
 MAX_JSON_FILE_BYTES = 20 * 1024 * 1024  # 20 MB
+MAX_SCRIPT_FILE_BYTES = 512 * 1024  # 512 KB
 MAX_GET_FINDING_BYTES = 256 * 1024  # 256 KB (< 1 MB StdioTransport limit)
 MAX_EVIDENCE_FIELD_CHARS = 4000
 MAX_TARGET_LENGTH = 253
@@ -67,6 +75,12 @@ MAX_TIMEOUT_SECONDS = 600
 DEFAULT_TIMEOUT_SECONDS = 60
 DEFAULT_PAGE_LIMIT = 25
 MAX_PAGE_LIMIT = 100
+SOURCE_TOOL_NAME = "ad-guardian"
+VALID_POC_ACTIONS: frozenset[str] = frozenset({"get", "attach"})
+
+_SCRIPT_FILENAME_RE = re.compile(r"^(?:remediate|rollback)_AD-00[1-8]\.ps1$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_MANIFEST_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
 
 _DNS_HOSTNAME_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?"
@@ -284,6 +298,145 @@ def _sanitize_evidence(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {str(k): _sanitize_evidence(v) for k, v in obj.items()}
     return obj
+
+
+def _validate_script_filename(filename: Any) -> str:
+    if not isinstance(filename, str) or _has_control_chars(filename):
+        raise ValidationError("Invalid remediation script filename")
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise ValidationError(f"Unsafe remediation script filename rejected: {filename!r}")
+    if not _SCRIPT_FILENAME_RE.match(filename):
+        raise ValidationError(f"Unexpected remediation script filename: {filename!r}")
+    return filename
+
+
+def _read_contained_bytes(base_dir: Path, filename: str, *, max_bytes: int = MAX_SCRIPT_FILE_BYTES) -> bytes:
+    """Resolve filename strictly inside base_dir (blocks traversal and symlink escapes)."""
+    base_resolved = base_dir.resolve(strict=True)
+    candidate = base_resolved / filename
+    try:
+        resolved = candidate.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise IntegrityError(f"Missing remediation artifact: {filename}") from exc
+    if resolved.parent != base_resolved:
+        raise IntegrityError(f"Path escape rejected for remediation artifact: {filename}")
+    if not resolved.is_file():
+        raise IntegrityError(f"Remediation artifact is not a regular file: {filename}")
+    size = resolved.stat().st_size
+    if size > max_bytes:
+        raise IntegrityError(
+            f"Remediation artifact '{filename}' exceeds max size ({max_bytes} bytes)"
+        )
+    try:
+        return resolved.read_bytes()
+    except OSError as exc:
+        raise IntegrityError(f"Failed to read remediation artifact: {filename}") from exc
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _load_and_verify_manifest(
+    remediation_dir: Path,
+    expected_manifest_sha256: Optional[str],
+) -> Optional[dict[str, str]]:
+    """Parse and cryptographically verify manifest.sha256 if present (fail-closed)."""
+    manifest_path = remediation_dir / "manifest.sha256"
+    if not manifest_path.exists() and not manifest_path.is_symlink():
+        if expected_manifest_sha256 is not None:
+            raise IntegrityError("Expected manifest.sha256 is missing from remediation_dir")
+        return None
+
+    raw_bytes = _read_contained_bytes(remediation_dir, "manifest.sha256")
+    actual_manifest_hash = _sha256_hex(raw_bytes)
+    if expected_manifest_sha256 is not None:
+        if not isinstance(expected_manifest_sha256, str) or not _SHA256_HEX_RE.match(
+            expected_manifest_sha256
+        ):
+            raise IntegrityError("Invalid expected manifest SHA-256 digest")
+        if not hmac.compare_digest(actual_manifest_hash, expected_manifest_sha256.lower()):
+            raise IntegrityError("manifest.sha256 SHA-256 mismatch")
+
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise IntegrityError("manifest.sha256 is not valid UTF-8") from exc
+
+    entries: dict[str, str] = {}
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = _MANIFEST_LINE_RE.match(line)
+        if not match:
+            raise IntegrityError(
+                f"Malformed line {line_no} in manifest.sha256"
+            )
+        digest = match.group(1).lower()
+        filename = match.group(2).strip()
+        try:
+            safe_name = _validate_script_filename(filename)
+        except ValidationError as exc:
+            raise IntegrityError(
+                f"Unsafe filename in manifest.sha256 line {line_no}"
+            ) from exc
+        entries[safe_name] = digest
+    return entries
+
+
+def _load_verified_script_text(
+    remediation_dir: Path,
+    filename: str,
+    expected_sha256: Optional[str],
+    manifest_entries: Optional[dict[str, str]],
+) -> str:
+    """Validate filename, containment, manifest entry, and SHA-256 before returning text."""
+    safe_name = _validate_script_filename(filename)
+    if not isinstance(expected_sha256, str) or not _SHA256_HEX_RE.match(expected_sha256):
+        raise IntegrityError(f"Missing or invalid expected SHA-256 for {safe_name}")
+    raw = _read_contained_bytes(remediation_dir, safe_name)
+    actual_hash = _sha256_hex(raw)
+    if not hmac.compare_digest(actual_hash, expected_sha256.lower()):
+        raise IntegrityError(f"SHA-256 mismatch for {safe_name}")
+    if manifest_entries is not None:
+        manifest_hash = manifest_entries.get(safe_name)
+        if manifest_hash is None:
+            raise IntegrityError(f"Artifact {safe_name} missing from manifest.sha256")
+        if not hmac.compare_digest(actual_hash, manifest_hash):
+            raise IntegrityError(f"Manifest SHA-256 mismatch for {safe_name}")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise IntegrityError(f"Artifact {safe_name} is not valid UTF-8") from exc
+
+
+def _open_fact_store() -> Any:
+    """Open the shared SQLite session FactStore resolved via get_facts_db_path()."""
+    from pentestagent.store import FactStore, get_facts_db_path
+
+    return FactStore(get_facts_db_path())
+
+
+def _lookup_fact_status_map(domain_sid: str, rule_id: str) -> dict[str, dict[str, Any]]:
+    """Best-effort FactStore lookup keyed by external_ref for get_finding enrichment."""
+    try:
+        store = _open_fact_store()
+        rows = store.query_findings(source_tool=SOURCE_TOOL_NAME, limit=500)
+    except Exception:
+        return {}
+    exact_ref = build_external_ref(domain_sid, rule_id)
+    prefix = f"{exact_ref}:"
+    status_map: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        ref = row.external_ref or ""
+        if ref == exact_ref or ref.startswith(prefix):
+            status_map[ref] = {
+                "finding_id": row.id,
+                "verified": row.verified,
+                "status": row.status,
+            }
+    return status_map
 
 
 @dataclass(frozen=True)
@@ -716,6 +869,7 @@ class AdGuardianService:
             "affected_objects": [],
         }
 
+        fact_status_map = _lookup_fact_status_map(domain_sid, norm_rule)
         enriched_items: list[dict[str, Any]] = []
         truncated_for_size = False
         for obj in page_slice:
@@ -729,7 +883,7 @@ class AdGuardianService:
                 "risk_tag": obj.get("risk_tag"),
                 "external_ref": ext_ref,
                 "evidence": _sanitize_evidence(obj.get("evidence", {})),
-                "fact_store_status": None,
+                "fact_store_status": fact_status_map.get(ext_ref),
             }
             candidate_list = enriched_items + [entry]
             response["affected_objects"] = candidate_list
@@ -748,3 +902,208 @@ class AdGuardianService:
         response["has_more"] = has_more
         response["next_offset"] = (offset + returned) if has_more else None
         return response
+
+    def suggest_remediation(
+        self,
+        rule_id: str,
+        *,
+        audit_id: Optional[str] = None,
+        include_scripts: bool = True,
+    ) -> dict[str, Any]:
+        """Return HITL remediation plan and SHA-256 verified PS 5.1+ scripts.
+
+        Strictly read-only: NEVER executes PowerShell or any subprocess.
+        """
+        if not isinstance(include_scripts, bool):
+            raise ValidationError("include_scripts must be a boolean")
+
+        cached = self._get_cached(audit_id)
+        finding = self._find_rule(cached.audit_result, rule_id)
+        norm_rule = str(finding["rule_id"])
+        plan = finding.get("remediation")
+
+        base_response: dict[str, Any] = {
+            "audit_id": cached.audit_result["metadata"]["audit_id"],
+            "rule_id": norm_rule,
+            "status": finding["status"],
+            "severity": finding["severity"],
+            "execution_performed": False,
+            "requires_human_review": True,
+            "scripts_included": False,
+            "integrity_verified": False,
+        }
+
+        if not isinstance(plan, dict):
+            base_response["has_remediation"] = False
+            base_response["remediation_plan"] = None
+            base_response["warning"] = (
+                f"No remediation plan generated for {norm_rule} (status={finding['status']})."
+            )
+            return base_response
+
+        base_response["has_remediation"] = True
+        base_response["remediation_plan"] = dict(plan)
+
+        script_file = plan.get("script_file")
+        rollback_file = plan.get("rollback_file")
+
+        # Validate filenames up front even when remediation_dir is absent so unsafe
+        # path values in untrusted audit JSON are always rejected fail-closed.
+        if script_file is not None:
+            _validate_script_filename(script_file)
+        if rollback_file is not None:
+            _validate_script_filename(rollback_file)
+
+        if not include_scripts:
+            base_response["warning"] = "Script text omitted (include_scripts=false)."
+            return base_response
+
+        if cached.remediation_dir is None or not cached.remediation_dir.is_dir():
+            base_response["warning"] = (
+                "remediation_dir is not available; returning plan metadata only."
+            )
+            return base_response
+
+        expected_manifest_sha = cached.audit_result.get("remediation_manifest", {}).get(
+            "manifest_sha256"
+        )
+        manifest_entries = _load_and_verify_manifest(
+            cached.remediation_dir, expected_manifest_sha
+        )
+
+        remediate_content: Optional[str] = None
+        rollback_content: Optional[str] = None
+        if script_file is not None:
+            remediate_content = _load_verified_script_text(
+                cached.remediation_dir,
+                script_file,
+                plan.get("script_sha256"),
+                manifest_entries,
+            )
+        if rollback_file is not None:
+            rollback_content = _load_verified_script_text(
+                cached.remediation_dir,
+                rollback_file,
+                plan.get("rollback_sha256"),
+                manifest_entries,
+            )
+
+        base_response["scripts_included"] = (
+            remediate_content is not None or rollback_content is not None
+        )
+        base_response["integrity_verified"] = True
+        if remediate_content is not None:
+            base_response["remediate_script_content"] = remediate_content
+        if rollback_content is not None:
+            base_response["rollback_script_content"] = rollback_content
+        return base_response
+
+    def attach_poc(
+        self,
+        *,
+        action: str,
+        rule_id: str,
+        audit_id: Optional[str] = None,
+        object_id: Optional[str] = None,
+        target: Optional[str] = None,
+        verified: bool = True,
+        status: Optional[str] = None,
+        evidence_cmd: Optional[str] = None,
+        evidence_output: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Query or promote ad-guardian findings in the shared SQLite FactStore."""
+        if not isinstance(action, str) or action.strip().lower() not in VALID_POC_ACTIONS:
+            raise ValidationError(f"action must be one of {sorted(VALID_POC_ACTIONS)}")
+        norm_action = action.strip().lower()
+
+        cached = self._get_cached(audit_id)
+        metadata = cached.audit_result["metadata"]
+        domain_sid = str(metadata["domain_sid"])
+        domain_dns_root = str(metadata["domain_dns_root"])
+        finding = self._find_rule(cached.audit_result, rule_id)
+        norm_rule = str(finding["rule_id"])
+
+        clean_obj_id = object_id.strip() if isinstance(object_id, str) and object_id.strip() else None
+        canonical_ref = build_external_ref(domain_sid, norm_rule, clean_obj_id)
+        store = _open_fact_store()
+
+        if norm_action == "get":
+            if clean_obj_id is not None:
+                rows = store.query_findings(external_ref=canonical_ref, limit=50)
+            else:
+                prefix = f"{build_external_ref(domain_sid, norm_rule)}:"
+                exact = build_external_ref(domain_sid, norm_rule)
+                all_rows = store.query_findings(source_tool=SOURCE_TOOL_NAME, limit=500)
+                rows = [
+                    r
+                    for r in all_rows
+                    if (r.external_ref or "") == exact
+                    or (r.external_ref or "").startswith(prefix)
+                ]
+            return {
+                "audit_id": metadata["audit_id"],
+                "rule_id": norm_rule,
+                "external_ref": canonical_ref,
+                "count": len(rows),
+                "findings": [r.to_dict() for r in rows],
+            }
+
+        if not isinstance(verified, bool):
+            raise ValidationError("verified must be a boolean")
+
+        matched_obj: Optional[dict[str, Any]] = None
+        if clean_obj_id is not None:
+            for obj in finding.get("affected_objects", []):
+                if str(obj.get("id", "")) == clean_obj_id:
+                    matched_obj = obj
+                    break
+            if matched_obj is None:
+                raise NotFoundError(
+                    f"object_id '{clean_obj_id}' not found in {norm_rule} affected_objects"
+                )
+
+        if matched_obj is not None:
+            display = str(matched_obj.get("display_name") or clean_obj_id)
+            title = f"[{norm_rule}] {finding['title']} ({display})"
+            obj_evidence = matched_obj.get("evidence")
+            default_target = domain_dns_root
+            if isinstance(obj_evidence, dict):
+                host_val = obj_evidence.get("hostname") or obj_evidence.get("dns_host_name")
+                if isinstance(host_val, str) and host_val.strip():
+                    default_target = host_val.strip()
+        else:
+            title = f"[{norm_rule}] {finding['title']}"
+            default_target = domain_dns_root
+
+        resolved_target = (
+            target.strip()
+            if isinstance(target, str) and target.strip()
+            else default_target
+        )
+        resolved_status = (
+            status.strip().lower()
+            if isinstance(status, str) and status.strip()
+            else ("confirmed" if verified else "open")
+        )
+
+        try:
+            rec = store.upsert_finding(
+                title=title,
+                severity=str(finding["severity"]),
+                target=resolved_target,
+                status=resolved_status,
+                verified=verified,
+                evidence_cmd=evidence_cmd,
+                evidence_output=evidence_output,
+                source_tool=SOURCE_TOOL_NAME,
+                external_ref=canonical_ref,
+            )
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+
+        return {
+            "audit_id": metadata["audit_id"],
+            "rule_id": norm_rule,
+            "external_ref": canonical_ref,
+            "finding": rec.to_dict(),
+        }
