@@ -206,3 +206,43 @@ class TestGatherCommandTargets:
         candidates = gather_command_targets("curl http://out-of-scope-host.com/x")
         assert candidates == ["out-of-scope-host.com"]
         assert all(is_target_in_scope(c, ["10.10.10.0/24"]) is False for c in candidates)
+
+    def test_ipv6_url_and_literal_extracted(self):
+        assert "2001:db8::9" in gather_command_targets("curl http://[2001:db8::9]/")
+        assert "2001:db8::9" in gather_command_targets("curl http://[2001:db8::9]:8080/api")
+        assert "2001:db8::9" in gather_command_targets("ping6 2001:db8::9")
+        assert "2001:db8::" in gather_command_targets("nmap -6 2001:db8::/64")
+
+    def test_timestamps_not_extracted_as_ipv6(self):
+        assert gather_command_targets("echo 12:34:56") == []
+
+
+# ---------------------------------------------------------------------------
+# Recursive gather_candidate_targets & fail-closed is_target_in_scope
+# ---------------------------------------------------------------------------
+
+
+class TestRecursiveCandidatesAndFailClosed:
+    def test_nested_dict_target_extracted(self):
+        result = gather_candidate_targets({"options": {"host": "10.9.9.9"}})
+        assert "10.9.9.9" in result
+
+    def test_list_of_nested_dicts_extracted(self):
+        result = gather_candidate_targets(
+            {"steps": [{"target": "10.0.0.1"}, {"nested": {"url": "http://10.9.9.9"}}]}
+        )
+        assert "10.0.0.1" in result
+        assert "http://10.9.9.9" in result
+
+    def test_cycle_safe_extraction(self):
+        cyclic = {"host": "10.0.0.1"}
+        cyclic["self"] = cyclic
+        result = gather_candidate_targets(cyclic)
+        assert "10.0.0.1" in result
+
+    def test_is_target_in_scope_fail_closed_on_invalid_allowed(self):
+        assert is_target_in_scope("10.0.0.1", None) is False  # type: ignore[arg-type]
+        assert is_target_in_scope("10.0.0.1", "10.0.0.1") is False  # type: ignore[arg-type]
+        assert is_target_in_scope("10.0.0.1", ["10.0.0.0/999"]) is False
+        assert is_target_in_scope("10.0.0.0/24", ["2001:db8::/64"]) is False
+        assert is_target_in_scope("10.0.0.1", ["2001:db8::/64"]) is False
