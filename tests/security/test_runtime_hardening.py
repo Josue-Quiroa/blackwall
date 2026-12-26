@@ -15,7 +15,6 @@ from pentestagent.runtime.docker_runtime import DockerConfig, DockerRuntime
 from pentestagent.runtime.runtime import CommandResult, LocalRuntime, Runtime
 from pentestagent.tools.terminal import terminal
 
-
 # ---------------------------------------------------------------------------
 # API contract checks
 # ---------------------------------------------------------------------------
