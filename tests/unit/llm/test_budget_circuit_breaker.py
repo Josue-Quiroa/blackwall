@@ -2,6 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -317,3 +318,172 @@ async def test_crew_orchestrator_cuts_cleanly_on_budget_exceeded():
     assert "MAX_STEPS" in stop_ev["stop_reason"]
     saved_notes = await notes_module.get_all_notes()
     assert "budget_circuit_breaker_stop" in saved_notes
+
+
+# ---------------------------------------------------------------------------
+# Cycle 3: generate_stream() usage accounting & offline fallback (HIGH-5)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_generate_stream_bills_real_usage_chunk_and_handles_empty_choices():
+    from pentestagent.llm.budget import ModelRate, PricingTable
+
+    pricing = PricingTable(
+        inline_rates={
+            "openai/gpt-4o-mini": ModelRate(input_per_million=0.15, output_per_million=0.60)
+        }
+    )
+    breaker = BudgetCircuitBreaker(
+        global_limits=BudgetLimits(max_cost_usd=1.0, max_steps=5),
+        pricing_table=pricing,
+    )
+    llm = LLM(model="openai/gpt-4o-mini", config=ModelConfig())
+    llm.budget_breaker = breaker
+
+    captured_kwargs: list[dict[str, Any]] = []
+
+    async def _fake_stream(**kwargs: Any):
+        captured_kwargs.append(dict(kwargs))
+
+        async def _gen():
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="Hello "))],
+                usage=None,
+                model="openai/gpt-4o-mini",
+            )
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="world"))],
+                usage=None,
+                model="openai/gpt-4o-mini",
+            )
+            yield SimpleNamespace(
+                choices=[],
+                usage={"prompt_tokens": 1000, "completion_tokens": 500},
+                model="openai/gpt-4o-mini",
+            )
+
+        return _gen()
+
+    llm._litellm = SimpleNamespace(acompletion=_fake_stream)
+
+    chunks = [
+        chunk
+        async for chunk in llm.generate_stream("sys", [{"role": "user", "content": "hi"}])
+    ]
+
+    assert "".join(chunks) == "Hello world"
+    assert captured_kwargs[0].get("stream_options") == {"include_usage": True}
+    snap = breaker.snapshot()
+    assert snap.total_prompt_tokens == 1000
+    assert snap.total_completion_tokens == 500
+    assert snap.total_steps == 1
+    assert snap.total_cost_usd > 0.0
+
+
+@pytest.mark.asyncio
+async def test_generate_stream_retries_without_stream_options_and_estimates_offline(
+    monkeypatch,
+):
+    import tiktoken
+
+    from pentestagent.llm.budget import ModelRate, PricingTable
+
+    monkeypatch.setattr(
+        tiktoken,
+        "get_encoding",
+        lambda _name: (_ for _ in ()).throw(RuntimeError("offline")),
+    )
+
+    pricing = PricingTable(
+        inline_rates={
+            "openai/gpt-4o-mini": ModelRate(input_per_million=0.15, output_per_million=0.60)
+        }
+    )
+    breaker = BudgetCircuitBreaker(
+        global_limits=BudgetLimits(max_cost_usd=1.0, max_steps=5),
+        pricing_table=pricing,
+    )
+    llm = LLM(model="openai/gpt-4o-mini", config=ModelConfig())
+    llm.budget_breaker = breaker
+
+    calls: list[dict[str, Any]] = []
+
+    async def _fake_stream(**kwargs: Any):
+        calls.append(dict(kwargs))
+        if "stream_options" in kwargs:
+            raise RuntimeError("Unknown parameter: stream_options")
+
+        async def _gen():
+            yield SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content="Estimated stream output text.")
+                    )
+                ],
+                usage=None,
+                model="openai/gpt-4o-mini",
+            )
+
+        return _gen()
+
+    llm._litellm = SimpleNamespace(acompletion=_fake_stream)
+
+    chunks = [
+        chunk
+        async for chunk in llm.generate_stream(
+            "system prompt", [{"role": "user", "content": "scan target"}]
+        )
+    ]
+
+    assert "".join(chunks) == "Estimated stream output text."
+    assert len(calls) == 2
+    assert "stream_options" in calls[0]
+    assert "stream_options" not in calls[1]
+    snap = breaker.snapshot()
+    assert snap.total_prompt_tokens > 0
+    assert snap.total_completion_tokens > 0
+    assert snap.total_steps == 1
+    assert snap.total_cost_usd > 0.0
+
+
+@pytest.mark.asyncio
+async def test_generate_stream_skips_stream_options_for_anthropic_and_bills():
+    from pentestagent.llm.budget import ModelRate, PricingTable
+
+    pricing = PricingTable(
+        inline_rates={"claude-*": ModelRate(input_per_million=3.0, output_per_million=15.0)}
+    )
+    breaker = BudgetCircuitBreaker(
+        global_limits=BudgetLimits(max_cost_usd=1.0, max_steps=5),
+        pricing_table=pricing,
+    )
+    llm = LLM(model="claude-3-5-sonnet-20241022", config=ModelConfig())
+    llm.budget_breaker = breaker
+
+    captured_kwargs: list[dict[str, Any]] = []
+
+    async def _fake_stream(**kwargs: Any):
+        captured_kwargs.append(dict(kwargs))
+
+        async def _gen():
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="Hi there"))],
+                usage=None,
+                model="claude-3-5-sonnet-20241022",
+            )
+
+        return _gen()
+
+    llm._litellm = SimpleNamespace(acompletion=_fake_stream)
+
+    chunks = [
+        chunk
+        async for chunk in llm.generate_stream("sys", [{"role": "user", "content": "hi"}])
+    ]
+
+    assert "".join(chunks) == "Hi there"
+    assert "stream_options" not in captured_kwargs[0]
+    snap = breaker.snapshot()
+    assert snap.total_cost_usd > 0.0
+    assert snap.total_steps == 1

@@ -479,3 +479,177 @@ class TestInitializerAndCLIDefaults:
         assert fake_local_cls.call_count == 1
         assert fake_local_cls.call_args.kwargs.get("allow_unsafe_local") is True
         assert any("unsafe" in rec.message.lower() for rec in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# Cycle 1: docker-compose hardening & copy_to_container command injection
+# ---------------------------------------------------------------------------
+
+
+class TestDockerComposeHardening:
+    def test_kali_compose_services_are_hardened_without_privileged_or_sys_admin(self):
+        import yaml
+
+        compose_path = Path(__file__).resolve().parent.parent.parent / "docker-compose.yml"
+        data = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+        services = data["services"]
+
+        for svc_name in ("pentestagent-kali", "pentestagent-kali-arm64"):
+            svc = services[svc_name]
+            assert not svc.get("privileged", False), f"{svc_name} must not set privileged: true"
+            cap_drop = svc.get("cap_drop") or []
+            cap_add = svc.get("cap_add") or []
+            security_opt = svc.get("security_opt") or []
+            assert "SYS_ADMIN" not in cap_add, f"{svc_name} must not grant SYS_ADMIN"
+            assert "ALL" in cap_drop, f"{svc_name} must drop ALL capabilities"
+            assert set(cap_add) == {"NET_RAW", "NET_ADMIN"}, (
+                f"{svc_name} must only add NET_RAW and NET_ADMIN, got {cap_add}"
+            )
+            assert "no-new-privileges:true" in security_opt, (
+                f"{svc_name} must set no-new-privileges:true"
+            )
+
+
+class TestDockerCopyToContainerInjection:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "container_path",
+        [
+            "/tmp/a; id/file.txt",
+            "/tmp/$(whoami)/file.txt",
+            "/tmp/a`id`/file.txt",
+        ],
+    )
+    async def test_copy_to_container_uses_exec_argv_not_shell(
+        self, tmp_path: Path, container_path: str
+    ):
+        from pathlib import PurePosixPath
+
+        local_file = tmp_path / "payload.txt"
+        local_file.write_text("hello", encoding="utf-8")
+
+        fake_exec = MagicMock()
+        fake_exec.exit_code = 0
+        fake_exec.output = (b"", b"")
+        fake_container = MagicMock()
+        fake_container.exec_run = MagicMock(return_value=fake_exec)
+        fake_container.put_archive = MagicMock()
+
+        runtime = DockerRuntime()
+        runtime.container = fake_container
+        runtime.execute_command = AsyncMock(
+            side_effect=AssertionError("execute_command (bash -c) must not be called")
+        )
+
+        await runtime.copy_to_container(local_file, container_path)
+
+        expected_dir = PurePosixPath(container_path).parent.as_posix()
+        assert runtime.execute_command.call_count == 0
+        fake_container.exec_run.assert_called_once()
+        exec_cmd = fake_container.exec_run.call_args.kwargs.get("cmd")
+        assert exec_cmd == ["mkdir", "-p", "--", expected_dir]
+        fake_container.put_archive.assert_called_once()
+        assert fake_container.put_archive.call_args.args[0] == expected_dir
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_path", ["", "   ", "/tmp/bad\x00path/file.txt"])
+    async def test_copy_to_container_rejects_empty_or_null_path(
+        self, tmp_path: Path, bad_path: str
+    ):
+        local_file = tmp_path / "payload.txt"
+        local_file.write_text("hello", encoding="utf-8")
+
+        fake_container = MagicMock()
+        fake_container.exec_run = MagicMock()
+        fake_container.put_archive = MagicMock()
+
+        runtime = DockerRuntime()
+        runtime.container = fake_container
+
+        with pytest.raises(ValueError):
+            await runtime.copy_to_container(local_file, bad_path)
+
+        fake_container.exec_run.assert_not_called()
+        fake_container.put_archive.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Cycle 2: LocalRuntime browser_action / proxy_action unsafe-local gate
+# ---------------------------------------------------------------------------
+
+
+class TestLocalRuntimeBrowserProxyGate:
+    @pytest.mark.asyncio
+    async def test_browser_action_blocked_without_opt_in(self, monkeypatch):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        runtime = LocalRuntime()
+        ensure_spy = AsyncMock(
+            side_effect=AssertionError("_ensure_browser must not be called")
+        )
+        runtime._ensure_browser = ensure_spy
+
+        result = await runtime.browser_action("navigate", url="http://127.0.0.1")
+
+        assert "error" in result
+        err = result["error"].lower()
+        assert "allow_unsafe_local" in err or "dockerruntime" in err
+        assert ensure_spy.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_proxy_action_blocked_without_opt_in(self, monkeypatch):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        import httpx
+
+        client_spy = MagicMock(
+            side_effect=AssertionError("httpx.AsyncClient must not be called")
+        )
+        monkeypatch.setattr(httpx, "AsyncClient", client_spy)
+
+        runtime = LocalRuntime()
+        result = await runtime.proxy_action("get", url="http://127.0.0.1")
+
+        assert "error" in result
+        err = result["error"].lower()
+        assert "allow_unsafe_local" in err or "dockerruntime" in err
+        assert client_spy.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_browser_and_proxy_allowed_with_opt_in_and_warn_once(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        import httpx
+
+        fake_page = MagicMock()
+        fake_page.url = "http://127.0.0.1/"
+        fake_page.goto = AsyncMock()
+        fake_page.title = AsyncMock(return_value="ok")
+
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.headers = {}
+        fake_resp.text = "ok"
+
+        fake_client = MagicMock()
+        fake_client.get = AsyncMock(return_value=fake_resp)
+        fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+        fake_client.__aexit__ = AsyncMock(return_value=None)
+        monkeypatch.setattr(httpx, "AsyncClient", MagicMock(return_value=fake_client))
+
+        runtime = LocalRuntime(allow_unsafe_local=True)
+        runtime._ensure_browser = AsyncMock()
+        runtime._page = fake_page
+
+        with caplog.at_level(logging.WARNING):
+            b_res = await runtime.browser_action("navigate", url="http://127.0.0.1")
+            p_res = await runtime.proxy_action("get", url="http://127.0.0.1")
+
+        assert "error" not in b_res
+        assert p_res.get("status_code") == 200
+        unsafe_warnings = [
+            rec
+            for rec in caplog.records
+            if "allow_unsafe_local" in rec.message.lower()
+            or "unsafe local" in rec.message.lower()
+        ]
+        assert len(unsafe_warnings) == 1
