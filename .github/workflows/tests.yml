@@ -53,6 +53,7 @@ jobs:
             --tb=short \
             -v \
             --cov=pentestagent \
+            --cov=mcp_servers \
             --cov-report=xml:coverage-unit.xml \
             --cov-report=term-missing \
             --cov-fail-under=30
@@ -145,6 +146,7 @@ jobs:
             --tb=short \
             -q \
             --cov=pentestagent \
+            --cov=mcp_servers \
             --cov-report=xml:coverage-combined.xml \
             --cov-report=term-missing \
             --cov-fail-under=30
@@ -157,10 +159,39 @@ jobs:
           retention-days: 30
 
   # -----------------------------------------------------------------------
-  # Lint (runs in parallel with tests, does not block them)
+  # Windows offline unit + security tests
+  # -----------------------------------------------------------------------
+  windows-unit-tests:
+    name: Unit & Security Tests (Windows, Python 3.12)
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install core dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run unit and security tests on Windows
+        env:
+          OPENAI_API_KEY: sk-test-openai-placeholder
+          ANTHROPIC_API_KEY: sk-ant-test-placeholder
+          PENTESTAGENT_MODEL: gpt-4o
+        run: |
+          pytest tests/unit/ tests/security/ --tb=short -q --cov=pentestagent --cov=mcp_servers --cov-fail-under=30
+
+  # -----------------------------------------------------------------------
+  # Lint (ruff + pyright blocking; black check advisory)
   # -----------------------------------------------------------------------
   lint:
-    name: Lint (ruff + black check)
+    name: Lint (ruff + pyright + black check)
     runs-on: ubuntu-latest
 
     steps:
@@ -175,11 +206,28 @@ jobs:
       - name: Install linting tools
         run: |
           python -m pip install --upgrade pip
-          pip install ruff black
+          pip install -e ".[dev]" pyright
 
       - name: Run ruff
-        run: ruff check pentestagent/ --output-format=github
-        continue-on-error: true
+        run: ruff check pentestagent/ mcp_servers/ --output-format=github
+
+      - name: Run pyright on hardened core modules
+        run: |
+          pyright \
+            mcp_servers/ad_guardian_mcp.py \
+            pentestagent/playbooks/ad_guardian_audit.py \
+            pentestagent/store/sqlite_store.py \
+            pentestagent/store/report.py \
+            pentestagent/tools/facts/__init__.py \
+            pentestagent/llm/budget.py \
+            pentestagent/llm/memory.py \
+            pentestagent/llm/utils.py \
+            pentestagent/mcp/mcp_rag_optimizer.py \
+            pentestagent/mcp/server/mcp_tools.py \
+            pentestagent/mcp/server/mcp_transport_streamable_http.py \
+            pentestagent/tools/notes/__init__.py \
+            pentestagent/workspaces/validation.py \
+            pentestagent/runtime/tool_server.py
 
       - name: Check formatting with black
         run: black --check pentestagent/
