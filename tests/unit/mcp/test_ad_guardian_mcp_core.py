@@ -605,9 +605,13 @@ class TestAdgListAndGetFindings:
                 "distinguished_name": f"CN=svc_big_{i},DC=corp,DC=local",
                 "object_type": "user",
                 "risk_tag": "standard_rc4_only",
-                "evidence": {"blob": "X" * 30_000},
+                "evidence": {
+                    "blob_a": "A" * 3_500,
+                    "blob_b": "B" * 3_500,
+                    "blob_c": "C" * 3_500,
+                },
             }
-            for i in range(20)
+            for i in range(40)
         ]
         audit_file = _write_json(
             tmp_path / "audit.json",
