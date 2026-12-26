@@ -11,7 +11,7 @@ using Python stdlib only (plus local ``pentestagent.store`` for FactStore access
 
 Security invariants:
 - Strictly read-only over Active Directory (no remediation execution ever).
-- Zero shell=True / create_subprocess_shell / os.system / eval / exec.
+- No shell execution or dynamic code evaluation (explicit argv arrays only).
 - Explicit argv arrays with timeouts on every subprocess call.
 - Strict target validation against PowerShell parameter injection.
 - Fail-closed SHA-256 verification and path containment for PS 5.1+ scripts.
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import os
@@ -1107,3 +1108,365 @@ class AdGuardianService:
             "external_ref": canonical_ref,
             "finding": rec.to_dict(),
         }
+
+
+def get_tool_definitions() -> list[dict[str, Any]]:
+    """Return MCP tool descriptors for the exact 5 bounded ad-guardian tools."""
+    return [
+        {
+            "name": "adg_run_audit",
+            "description": (
+                "Run or load a strictly read-only ad-guardian Active Directory audit. "
+                "Provide exactly one of audit_result_path, snapshot_path, or target."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "audit_result_path": {
+                        "type": "string",
+                        "description": "Path to a pre-generated audit_result.json (Schema v1.0.0).",
+                    },
+                    "snapshot_path": {
+                        "type": "string",
+                        "description": "Path to a collector snapshot.json to evaluate via ad-guardian-engine.",
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "In-scope DC IP or DNS hostname for read-only ADSI collection + engine.",
+                    },
+                    "remediation_dir": {
+                        "type": "string",
+                        "description": "Optional directory containing remediate_/rollback_ .ps1 and manifest.sha256.",
+                    },
+                    "language": {
+                        "type": "string",
+                        "enum": ["es", "en"],
+                        "description": "Output language for engine mode (default: es).",
+                    },
+                    "query_all_dcs": {
+                        "type": "boolean",
+                        "description": "Query all DCs for lastLogon in live target mode (default: false).",
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "description": "Subprocess timeout in seconds (5..600, default: 60).",
+                    },
+                },
+                "required": [],
+            },
+        },
+        {
+            "name": "adg_list_findings",
+            "description": (
+                "List compact summaries of AD-001..AD-008 findings from a cached audit "
+                "filtered by status, severity, or rule_id."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "audit_id": {"type": "string", "description": "Cached audit ID (defaults to latest)."},
+                    "status": {
+                        "type": "string",
+                        "enum": ["fail", "pass", "indeterminate", "all"],
+                        "description": "Filter by rule status (default: fail).",
+                    },
+                    "severity": {
+                        "type": "string",
+                        "enum": ["critical", "high", "medium", "low", "info"],
+                        "description": "Filter by finding severity.",
+                    },
+                    "rule_id": {
+                        "type": "string",
+                        "enum": list(RULE_IDS),
+                        "description": "Filter by specific rule ID.",
+                    },
+                },
+                "required": [],
+            },
+        },
+        {
+            "name": "adg_get_finding",
+            "description": (
+                "Get detailed metadata and paginated affected_objects for a rule "
+                "(AD-001..AD-008), enriched with canonical external_ref and FactStore status."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rule_id": {
+                        "type": "string",
+                        "enum": list(RULE_IDS),
+                        "description": "Rule ID to inspect (AD-001..AD-008).",
+                    },
+                    "audit_id": {"type": "string", "description": "Cached audit ID (defaults to latest)."},
+                    "object_id": {
+                        "type": "string",
+                        "description": "Optional exact affected object ID filter.",
+                    },
+                    "offset": {"type": "integer", "description": "Pagination offset >= 0 (default: 0)."},
+                    "limit": {"type": "integer", "description": "Pagination limit 1..100 (default: 25)."},
+                },
+                "required": ["rule_id"],
+            },
+        },
+        {
+            "name": "adg_suggest_remediation",
+            "description": (
+                "Return HITL RemediationPlan and SHA-256 verified PowerShell 5.1+ "
+                "remediation/rollback script text for human review. NEVER executes scripts."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rule_id": {
+                        "type": "string",
+                        "enum": list(RULE_IDS),
+                        "description": "Rule ID (AD-001..AD-008).",
+                    },
+                    "audit_id": {"type": "string", "description": "Cached audit ID (defaults to latest)."},
+                    "include_scripts": {
+                        "type": "boolean",
+                        "description": "Include verified .ps1 script text if available (default: true).",
+                    },
+                },
+                "required": ["rule_id"],
+            },
+        },
+        {
+            "name": "adg_attach_poc",
+            "description": (
+                "Query ('get') or promote ('attach') ad-guardian findings in the shared "
+                "SQLite FactStore via canonical findings.external_ref. verified=true requires evidence."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["get", "attach"],
+                        "description": "Operation: query existing rows or upsert finding.",
+                    },
+                    "rule_id": {
+                        "type": "string",
+                        "enum": list(RULE_IDS),
+                        "description": "Rule ID (AD-001..AD-008).",
+                    },
+                    "audit_id": {"type": "string", "description": "Cached audit ID (defaults to latest)."},
+                    "object_id": {
+                        "type": "string",
+                        "description": "Affected object ID for per-object external_ref (omit for domain-level).",
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "Optional target override (validated by Blackwall scope gate).",
+                    },
+                    "verified": {
+                        "type": "boolean",
+                        "description": "Mark verified=true only when backed by evidence (default: true).",
+                    },
+                    "status": {
+                        "type": "string",
+                        "description": "Finding status (default: confirmed if verified else open).",
+                    },
+                    "evidence_cmd": {"type": "string", "description": "Command executed to verify finding."},
+                    "evidence_output": {"type": "string", "description": "Output confirming finding."},
+                },
+                "required": ["action", "rule_id"],
+            },
+        },
+    ]
+
+
+class AdGuardianMCPServer:
+    """Minimal JSON-RPC 2.0 STDIO dispatcher for the 5 ad-guardian tools."""
+
+    def __init__(self, service: Optional[AdGuardianService] = None) -> None:
+        self.service = service if service is not None else AdGuardianService()
+        self._tool_list = get_tool_definitions()
+
+    def dispatch_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(arguments, dict):
+            raise ValidationError("Tool arguments must be a JSON object")
+
+        if name == "adg_run_audit":
+            return self.service.run_audit(
+                audit_result_path=arguments.get("audit_result_path"),
+                snapshot_path=arguments.get("snapshot_path"),
+                target=arguments.get("target"),
+                remediation_dir=arguments.get("remediation_dir"),
+                language=arguments.get("language", "es"),
+                query_all_dcs=arguments.get("query_all_dcs", False),
+                timeout_seconds=arguments.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS),
+            )
+        if name == "adg_list_findings":
+            return self.service.list_findings(
+                audit_id=arguments.get("audit_id"),
+                status=arguments.get("status", "fail"),
+                severity=arguments.get("severity"),
+                rule_id=arguments.get("rule_id"),
+            )
+        if name == "adg_get_finding":
+            if "rule_id" not in arguments:
+                raise ValidationError("Missing required parameter: rule_id")
+            return self.service.get_finding(
+                arguments["rule_id"],
+                audit_id=arguments.get("audit_id"),
+                object_id=arguments.get("object_id"),
+                offset=arguments.get("offset", 0),
+                limit=arguments.get("limit", DEFAULT_PAGE_LIMIT),
+            )
+        if name == "adg_suggest_remediation":
+            if "rule_id" not in arguments:
+                raise ValidationError("Missing required parameter: rule_id")
+            return self.service.suggest_remediation(
+                arguments["rule_id"],
+                audit_id=arguments.get("audit_id"),
+                include_scripts=arguments.get("include_scripts", True),
+            )
+        if name == "adg_attach_poc":
+            if "action" not in arguments or "rule_id" not in arguments:
+                raise ValidationError("Missing required parameters: action and rule_id")
+            return self.service.attach_poc(
+                action=arguments["action"],
+                rule_id=arguments["rule_id"],
+                audit_id=arguments.get("audit_id"),
+                object_id=arguments.get("object_id"),
+                target=arguments.get("target"),
+                verified=arguments.get("verified", True),
+                status=arguments.get("status"),
+                evidence_cmd=arguments.get("evidence_cmd"),
+                evidence_output=arguments.get("evidence_output"),
+            )
+        raise ValidationError(f"Unknown tool: {name}")
+
+    def handle_request(self, request: dict[str, Any]) -> Optional[dict[str, Any]]:
+        req_id = request.get("id")
+        method = request.get("method")
+
+        if method == "notifications/initialized":
+            return None
+
+        if req_id is None:
+            return None
+
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "ad-guardian-mcp", "version": "1.0.0"},
+                },
+            }
+
+        if method == "tools/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"tools": self._tool_list},
+            }
+
+        if method == "tools/call":
+            params = request.get("params") or {}
+            tool_name = params.get("name")
+            arguments = params.get("arguments") or {}
+            if not isinstance(tool_name, str) or not tool_name:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Missing tool name"},
+                }
+            try:
+                payload = self.dispatch_tool(tool_name, arguments)
+            except AdGuardianError as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": str(exc)},
+                }
+            except Exception as exc:
+                sys.stderr.write(f"[ad-guardian-mcp] Unexpected error: {type(exc).__name__}\n")
+                sys.stderr.flush()
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": "Internal ad-guardian MCP error"},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                        }
+                    ]
+                },
+            }
+
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+
+def _configure_utf8_stdio() -> tuple[Any, Any]:
+    """Ensure explicit UTF-8 encoding on stdin/stdout (avoids Windows cp1252 issues)."""
+    stdin = sys.stdin
+    stdout = sys.stdout
+    reconf_in = getattr(stdin, "reconfigure", None)
+    if callable(reconf_in):
+        reconf_in(encoding="utf-8", errors="replace")
+    elif hasattr(stdin, "buffer"):
+        stdin = io.TextIOWrapper(stdin.buffer, encoding="utf-8", errors="replace")
+
+    reconf_out = getattr(stdout, "reconfigure", None)
+    if callable(reconf_out):
+        reconf_out(encoding="utf-8", errors="replace", newline="\n")
+    elif hasattr(stdout, "buffer"):
+        stdout = io.TextIOWrapper(
+            stdout.buffer, encoding="utf-8", errors="replace", newline="\n"
+        )
+    return stdin, stdout
+
+
+def main() -> None:
+    """Run the JSON-RPC 2.0 newline-delimited STDIO server loop."""
+    stdin, stdout = _configure_utf8_stdio()
+    server = AdGuardianMCPServer()
+
+    for line in stdin:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            request = json.loads(stripped)
+        except json.JSONDecodeError:
+            error_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": "Parse error"},
+            }
+            stdout.write(json.dumps(error_resp, separators=(",", ":")) + "\n")
+            stdout.flush()
+            continue
+
+        if not isinstance(request, dict):
+            continue
+
+        response = server.handle_request(request)
+        if response is not None:
+            stdout.write(
+                json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n"
+            )
+            stdout.flush()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
