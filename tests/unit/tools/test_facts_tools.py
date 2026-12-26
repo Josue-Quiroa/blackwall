@@ -12,7 +12,7 @@ import pentestagent.tools.notes as notes_module
 from pentestagent.agents.base_agent import BaseAgent
 from pentestagent.store import FactStore, set_facts_db_path
 from pentestagent.tools.executor import ToolExecutor
-from pentestagent.tools.loader import discover_tools, reload_tools
+from pentestagent.tools.loader import discover_tools, load_all_tools
 from pentestagent.tools.notes import save_system_note, set_notes_file
 from pentestagent.tools.registry import Tool, ToolSchema, get_tool
 from pentestagent.workspaces.validation import EXEMPT_LOCAL_TOOLS
@@ -49,7 +49,7 @@ def _make_agent(tools: list[Tool], scope: list[str] | None = None) -> BaseAgent:
 class TestFactToolDiscovery:
     def test_facts_module_discovered_and_tools_registered(self):
         assert "facts" in discover_tools()
-        reload_tools()
+        load_all_tools()
 
         rec = get_tool("record_fact")
         qry = get_tool("query_facts")
@@ -64,7 +64,7 @@ class TestFactToolDiscovery:
 class TestRecordAndQueryFactTools:
     @pytest.mark.asyncio
     async def test_record_and_query_all_entities(self):
-        reload_tools()
+        load_all_tools()
         rec = get_tool("record_fact")
         qry = get_tool("query_facts")
         assert rec is not None and qry is not None
@@ -180,7 +180,7 @@ class TestRecordAndQueryFactTools:
 
     @pytest.mark.asyncio
     async def test_record_fact_validation_errors(self):
-        reload_tools()
+        load_all_tools()
         rec = get_tool("record_fact")
         assert rec is not None
 
@@ -206,7 +206,7 @@ class TestRecordAndQueryFactTools:
     async def test_record_fact_auto_redacts_and_never_echoes_raw_secret(
         self, caplog: pytest.LogCaptureFixture
     ):
-        reload_tools()
+        load_all_tools()
         rec = get_tool("record_fact")
         qry = get_tool("query_facts")
         assert rec is not None and qry is not None
@@ -245,7 +245,7 @@ class TestRecordAndQueryFactTools:
     @pytest.mark.asyncio
     async def test_query_facts_clamps_excessive_limit(self, isolated_storage):
         _, db_path, _ = isolated_storage
-        reload_tools()
+        load_all_tools()
         qry = get_tool("query_facts")
         assert qry is not None
 
@@ -268,7 +268,7 @@ class TestScopeGateExemptionAndNotesCompatibility:
         self, isolated_storage
     ):
         tmp_path, _, _ = isolated_storage
-        reload_tools()
+        load_all_tools()
         rec = get_tool("record_fact")
         qry = get_tool("query_facts")
         assert rec is not None and qry is not None
@@ -298,7 +298,7 @@ class TestScopeGateExemptionAndNotesCompatibility:
 
     @pytest.mark.asyncio
     async def test_base_agent_allows_fact_tools_without_scope(self):
-        reload_tools()
+        load_all_tools()
         rec = get_tool("record_fact")
         qry = get_tool("query_facts")
         assert rec is not None and qry is not None
@@ -319,7 +319,7 @@ class TestScopeGateExemptionAndNotesCompatibility:
         self, isolated_storage
     ):
         _, db_path, notes_file = isolated_storage
-        reload_tools()
+        load_all_tools()
         notes_tool = get_tool("notes")
         rec = get_tool("record_fact")
         assert notes_tool is not None and rec is not None
