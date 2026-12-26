@@ -27,8 +27,15 @@ def _make_tool(name: str = "t", success: bool = True, delay: float = 0.0,
     return Tool(name=name, description="", schema=schema, execute_fn=fn)
 
 
-def _make_executor(timeout: int = 10, max_retries: int = 0) -> ToolExecutor:
-    return ToolExecutor(runtime=None, timeout=timeout, max_retries=max_retries)
+def _make_executor(
+    timeout: int = 10, max_retries: int = 0, scope: list = None
+) -> ToolExecutor:
+    return ToolExecutor(
+        runtime=None,
+        timeout=timeout,
+        max_retries=max_retries,
+        scope=scope if scope is not None else ["10.0.0.0/24"],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -143,14 +150,18 @@ class TestToolExecutorRetries:
             return "ok"
 
         tool = Tool(name="flaky", description="", schema=ToolSchema(), execute_fn=flaky)
-        executor = ToolExecutor(runtime=None, timeout=10, max_retries=1)
+        executor = ToolExecutor(
+            runtime=None, timeout=10, max_retries=1, scope=["10.0.0.0/24"]
+        )
         result = await executor.execute(tool, {})
         assert result.success is True
         assert attempt_count["n"] == 2
 
     @pytest.mark.asyncio
     async def test_exhausted_retries_returns_failure(self):
-        executor = ToolExecutor(runtime=None, timeout=10, max_retries=1)
+        executor = ToolExecutor(
+            runtime=None, timeout=10, max_retries=1, scope=["10.0.0.0/24"]
+        )
         tool = _make_tool(success=False)
         result = await executor.execute(tool, {"cmd": "x"})
         assert result.success is False
