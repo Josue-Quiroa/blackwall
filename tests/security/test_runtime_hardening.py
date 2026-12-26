@@ -571,3 +571,85 @@ class TestDockerCopyToContainerInjection:
 
         fake_container.exec_run.assert_not_called()
         fake_container.put_archive.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Cycle 2: LocalRuntime browser_action / proxy_action unsafe-local gate
+# ---------------------------------------------------------------------------
+
+
+class TestLocalRuntimeBrowserProxyGate:
+    @pytest.mark.asyncio
+    async def test_browser_action_blocked_without_opt_in(self, monkeypatch):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        runtime = LocalRuntime()
+        ensure_spy = AsyncMock(
+            side_effect=AssertionError("_ensure_browser must not be called")
+        )
+        runtime._ensure_browser = ensure_spy
+
+        result = await runtime.browser_action("navigate", url="http://127.0.0.1")
+
+        assert "error" in result
+        err = result["error"].lower()
+        assert "allow_unsafe_local" in err or "dockerruntime" in err
+        assert ensure_spy.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_proxy_action_blocked_without_opt_in(self, monkeypatch):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        import httpx
+
+        client_spy = MagicMock(
+            side_effect=AssertionError("httpx.AsyncClient must not be called")
+        )
+        monkeypatch.setattr(httpx, "AsyncClient", client_spy)
+
+        runtime = LocalRuntime()
+        result = await runtime.proxy_action("get", url="http://127.0.0.1")
+
+        assert "error" in result
+        err = result["error"].lower()
+        assert "allow_unsafe_local" in err or "dockerruntime" in err
+        assert client_spy.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_browser_and_proxy_allowed_with_opt_in_and_warn_once(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        import httpx
+
+        fake_page = MagicMock()
+        fake_page.url = "http://127.0.0.1/"
+        fake_page.goto = AsyncMock()
+        fake_page.title = AsyncMock(return_value="ok")
+
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.headers = {}
+        fake_resp.text = "ok"
+
+        fake_client = MagicMock()
+        fake_client.get = AsyncMock(return_value=fake_resp)
+        fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+        fake_client.__aexit__ = AsyncMock(return_value=None)
+        monkeypatch.setattr(httpx, "AsyncClient", MagicMock(return_value=fake_client))
+
+        runtime = LocalRuntime(allow_unsafe_local=True)
+        runtime._ensure_browser = AsyncMock()
+        runtime._page = fake_page
+
+        with caplog.at_level(logging.WARNING):
+            b_res = await runtime.browser_action("navigate", url="http://127.0.0.1")
+            p_res = await runtime.proxy_action("get", url="http://127.0.0.1")
+
+        assert "error" not in b_res
+        assert p_res.get("status_code") == 200
+        unsafe_warnings = [
+            rec
+            for rec in caplog.records
+            if "allow_unsafe_local" in rec.message.lower()
+            or "unsafe local" in rec.message.lower()
+        ]
+        assert len(unsafe_warnings) == 1
