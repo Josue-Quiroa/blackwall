@@ -1,0 +1,482 @@
+"""Security tests for LocalRuntime, DockerRuntime, terminal tool, and runtime defaults."""
+
+import asyncio
+import inspect
+import logging
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from pentestagent.interface.cli import run_cli
+from pentestagent.interface.initializer import build_agent_components
+from pentestagent.runtime.docker_runtime import DockerConfig, DockerRuntime
+from pentestagent.runtime.runtime import CommandResult, LocalRuntime, Runtime
+from pentestagent.tools.terminal import terminal
+
+
+# ---------------------------------------------------------------------------
+# API contract checks
+# ---------------------------------------------------------------------------
+
+
+class TestRuntimeContract:
+    def test_runtime_execute_command_has_cwd_param(self):
+        sig = inspect.signature(Runtime.execute_command)
+        assert "cwd" in sig.parameters
+        assert sig.parameters["cwd"].default is None
+        assert sig.parameters["timeout"].default == 300
+
+    def test_local_runtime_init_has_keyword_only_allow_unsafe_local(self):
+        sig = inspect.signature(LocalRuntime.__init__)
+        param = sig.parameters["allow_unsafe_local"]
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY
+        assert param.default is False
+
+    def test_build_agent_components_defaults_to_docker(self):
+        sig = inspect.signature(build_agent_components)
+        assert sig.parameters["docker"].default is True
+        assert sig.parameters["unsafe_local"].default is False
+
+    def test_run_cli_defaults_to_docker(self):
+        sig = inspect.signature(run_cli)
+        assert sig.parameters["use_docker"].default is True
+        assert sig.parameters["unsafe_local"].default is False
+
+
+# ---------------------------------------------------------------------------
+# LocalRuntime opt-in gate
+# ---------------------------------------------------------------------------
+
+
+class TestLocalRuntimeOptIn:
+    @pytest.mark.asyncio
+    async def test_execute_command_blocked_without_opt_in(self, monkeypatch):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        shell_spy = AsyncMock(side_effect=AssertionError("create_subprocess_shell must never be called"))
+        exec_spy = AsyncMock(side_effect=AssertionError("create_subprocess_exec must not be called"))
+        monkeypatch.setattr(asyncio, "create_subprocess_shell", shell_spy)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_spy)
+
+        runtime = LocalRuntime()
+        result = await runtime.execute_command("echo hi")
+
+        assert result.exit_code == -1
+        assert result.success is False
+        assert shell_spy.call_count == 0
+        assert exec_spy.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_execute_command_allowed_with_env_var(self, monkeypatch, tmp_path, caplog):
+        monkeypatch.setenv("PENTESTAGENT_UNSAFE_LOCAL", "1")
+        fake_proc = MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate = AsyncMock(return_value=(b"ok\n", b""))
+        exec_spy = AsyncMock(return_value=fake_proc)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_spy)
+
+        with caplog.at_level(logging.WARNING):
+            runtime = LocalRuntime()
+            result = await runtime.execute_command("echo ok", cwd=str(tmp_path))
+
+        assert result.exit_code == 0
+        assert exec_spy.call_count == 1
+        assert exec_spy.call_args.kwargs.get("cwd") == str(tmp_path)
+        assert any("unsafe" in rec.message.lower() or "local" in rec.message.lower() for rec in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_unsafe_local_warning_emitted_once(self, monkeypatch, caplog):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        fake_proc = MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate = AsyncMock(return_value=(b"ok\n", b""))
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=fake_proc))
+
+        with caplog.at_level(logging.WARNING):
+            runtime = LocalRuntime(allow_unsafe_local=True)
+            await runtime.execute_command("echo 1")
+            await runtime.execute_command("echo 2")
+
+        unsafe_warnings = [
+            rec for rec in caplog.records
+            if "allow_unsafe_local" in rec.message.lower()
+            or "pentestagent_unsafe_local" in rec.message.lower()
+            or "unsafe local" in rec.message.lower()
+        ]
+        assert len(unsafe_warnings) == 1
+
+
+# ---------------------------------------------------------------------------
+# LocalRuntime shell injection prevention
+# ---------------------------------------------------------------------------
+
+
+SHELL_INJECTION_COMMANDS = [
+    "echo ok; echo PWNED",
+    "echo ok && echo PWNED",
+    "echo ok || echo PWNED",
+    "echo $(id)",
+    "echo `id`",
+    "echo a | cat",
+    "echo a > out.txt",
+    "echo a >> out.txt",
+    "echo a < in.txt",
+    "echo a << EOF",
+    "echo a & echo b",
+    "(echo a)",
+    "echo a\nid",
+    "echo a\rid",
+    "echo a\x00b",
+]
+
+
+class TestLocalRuntimeShellInjection:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("payload", SHELL_INJECTION_COMMANDS)
+    async def test_injection_payloads_fail_closed(self, payload, monkeypatch, tmp_path):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        shell_spy = AsyncMock(side_effect=AssertionError("create_subprocess_shell MUST NOT be called"))
+        exec_spy = AsyncMock(side_effect=AssertionError("create_subprocess_exec MUST NOT be called for injection"))
+        monkeypatch.setattr(asyncio, "create_subprocess_shell", shell_spy)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_spy)
+
+        runtime = LocalRuntime(allow_unsafe_local=True)
+        result = await runtime.execute_command(payload, cwd=str(tmp_path))
+
+        assert result.exit_code == -1
+        assert result.success is False
+        assert shell_spy.call_count == 0
+        assert exec_spy.call_count == 0
+        assert not (tmp_path / "out.txt").exists()
+
+    @pytest.mark.asyncio
+    async def test_redirect_payload_creates_no_side_effect_file(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        marker = tmp_path / "pwned.txt"
+        runtime = LocalRuntime(allow_unsafe_local=True)
+
+        result = await runtime.execute_command(f"echo PWNED > {marker.as_posix()}")
+
+        assert result.exit_code == -1
+        assert not marker.exists()
+
+    @pytest.mark.asyncio
+    async def test_legitimate_command_uses_exec_with_argv_and_cwd(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        shell_spy = AsyncMock(side_effect=AssertionError("create_subprocess_shell MUST NOT be called"))
+        fake_proc = MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate = AsyncMock(return_value=(b"hello world\n", b""))
+        exec_spy = AsyncMock(return_value=fake_proc)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_shell", shell_spy)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_spy)
+
+        runtime = LocalRuntime(allow_unsafe_local=True)
+        result = await runtime.execute_command('echo "hello world"', timeout=10, cwd=str(tmp_path))
+
+        assert result.exit_code == 0
+        assert result.stdout == "hello world\n"
+        assert shell_spy.call_count == 0
+        assert exec_spy.call_count == 1
+        assert list(exec_spy.call_args.args) == ["echo", "hello world"]
+        assert exec_spy.call_args.kwargs["cwd"] == str(tmp_path)
+
+    @pytest.mark.asyncio
+    async def test_legitimate_real_command_with_cwd(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        runtime = LocalRuntime(allow_unsafe_local=True)
+        py_exec = Path(sys.executable).as_posix()
+        result = await runtime.execute_command(
+            f'{py_exec} -c "import os; print(os.getcwd())"',
+            timeout=10,
+            cwd=str(tmp_path),
+        )
+        assert result.success is True
+        assert Path(result.stdout.strip()).resolve() == tmp_path.resolve()
+
+
+# ---------------------------------------------------------------------------
+# Terminal tool working_dir handling
+# ---------------------------------------------------------------------------
+
+
+class TestTerminalToolHardening:
+    @pytest.mark.asyncio
+    async def test_working_dir_passed_as_cwd_not_shell_cd(self):
+        fake_runtime = MagicMock()
+        fake_runtime.execute_command = AsyncMock(
+            return_value=CommandResult(exit_code=0, stdout="ok", stderr="")
+        )
+
+        malicious_dir = "/tmp; id"
+        await terminal({"command": "echo hi", "working_dir": malicious_dir, "timeout": 15}, fake_runtime)
+
+        assert fake_runtime.execute_command.call_count == 1
+        call = fake_runtime.execute_command.call_args
+        assert call.args[0] == "echo hi"
+        assert "cd " not in call.args[0]
+        assert call.kwargs["cwd"] == malicious_dir
+        assert call.kwargs["timeout"] == 15
+
+    @pytest.mark.asyncio
+    async def test_flags_only_heuristic_runs_only_on_command(self):
+        fake_runtime = MagicMock()
+        tool_info = MagicMock()
+        tool_info.name = "nmap"
+        fake_runtime.environment = MagicMock(available_tools=[tool_info])
+        fake_runtime.execute_command = AsyncMock(
+            return_value=CommandResult(exit_code=0, stdout="", stderr="")
+        )
+
+        await terminal({"command": "-sV 10.0.0.1", "working_dir": "/tmp && id"}, fake_runtime)
+
+        call = fake_runtime.execute_command.call_args
+        assert call.args[0] == "nmap -sV 10.0.0.1"
+        assert call.kwargs["cwd"] == "/tmp && id"
+
+
+# ---------------------------------------------------------------------------
+# DockerRuntime & DockerConfig hardening
+# ---------------------------------------------------------------------------
+
+
+class TestDockerRuntimeHardening:
+    def test_docker_config_defaults_hardened_and_non_mutable(self):
+        cfg1 = DockerConfig()
+        cfg2 = DockerConfig()
+
+        assert cfg1.cap_drop == ["ALL"]
+        assert cfg1.cap_add == []
+        assert cfg1.security_opt == ["no-new-privileges:true"]
+        assert cfg1.pids_limit == 256
+        assert cfg1.volumes == {}
+        assert cfg1.environment == {}
+
+        # Must not share mutable defaults across instances
+        cfg1.cap_drop.append("X")
+        cfg1.cap_add.append("Y")
+        cfg1.security_opt.append("Z")
+        cfg1.volumes["a"] = "b"
+        cfg1.environment["K"] = "V"
+        assert cfg2.cap_drop == ["ALL"]
+        assert cfg2.cap_add == []
+        assert cfg2.security_opt == ["no-new-privileges:true"]
+        assert cfg2.volumes == {}
+        assert cfg2.environment == {}
+
+        # No None defaults on list/dict fields
+        for attr in ("cap_drop", "cap_add", "security_opt", "volumes", "environment"):
+            assert getattr(DockerConfig(), attr) is not None
+
+    @pytest.mark.asyncio
+    async def test_docker_start_passes_hardening_options_without_vpn(self, monkeypatch):
+        fake_container = MagicMock()
+        fake_client = MagicMock()
+        fake_client.containers.get.side_effect = Exception("not found")
+        fake_client.containers.run.return_value = fake_container
+
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = fake_client
+        monkeypatch.setitem(sys.modules, "docker", fake_docker)
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+        rt = DockerRuntime()
+        await rt.start()
+
+        kwargs = fake_client.containers.run.call_args.kwargs
+        assert kwargs["cap_drop"] == ["ALL"]
+        assert kwargs["cap_add"] == []
+        assert kwargs["security_opt"] == ["no-new-privileges:true"]
+        assert kwargs["pids_limit"] == 256
+
+    @pytest.mark.asyncio
+    async def test_docker_start_adds_net_admin_only_with_vpn(self, monkeypatch, tmp_path):
+        vpn_file = tmp_path / "client.ovpn"
+        vpn_file.write_text("client\n")
+
+        fake_container = MagicMock()
+        fake_client = MagicMock()
+        fake_client.containers.get.side_effect = Exception("not found")
+        fake_client.containers.run.return_value = fake_container
+
+        fake_docker = MagicMock()
+        fake_docker.from_env.return_value = fake_client
+        monkeypatch.setitem(sys.modules, "docker", fake_docker)
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+        rt = DockerRuntime(vpn_config=vpn_file)
+        rt._setup_vpn = AsyncMock()
+        await rt.start()
+
+        kwargs = fake_client.containers.run.call_args.kwargs
+        assert kwargs["cap_drop"] == ["ALL"]
+        assert "NET_ADMIN" in kwargs["cap_add"]
+        assert kwargs["security_opt"] == ["no-new-privileges:true"]
+        assert kwargs["pids_limit"] == 256
+
+    @pytest.mark.asyncio
+    async def test_browser_navigate_uses_safe_argv_not_bash_c(self):
+        fake_container = MagicMock()
+        exec_res = MagicMock()
+        exec_res.exit_code = 0
+        exec_res.output = (b"<html>ok</html>", b"")
+        fake_container.exec_run.return_value = exec_res
+
+        rt = DockerRuntime()
+        rt.container = fake_container
+
+        evil_url = "http://a' && id #"
+        result = await rt.browser_action("navigate", url=evil_url)
+
+        assert "error" not in result
+        first_call = fake_container.exec_run.call_args_list[0]
+        cmd = first_call.kwargs.get("cmd") if "cmd" in first_call.kwargs else first_call.args[0]
+        assert cmd == ["curl", "-s", "-L", "-o", "/tmp/page.html", "--", evil_url]
+        assert "bash" not in cmd
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_port", [True, False, 0, -1, 65536, "8080", "8080; id", None])
+    async def test_proxy_start_rejects_invalid_port(self, bad_port):
+        rt = DockerRuntime()
+        rt.container = MagicMock()
+
+        result = await rt.proxy_action("start", port=bad_port)
+        assert "error" in result
+        rt.container.exec_run.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Initializer & CLI default-to-Docker & fail-closed gate
+# ---------------------------------------------------------------------------
+
+
+class TestInitializerAndCLIDefaults:
+    @pytest.mark.asyncio
+    async def test_initializer_rejects_local_without_unsafe_local(self, monkeypatch):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        with pytest.raises(RuntimeError, match="unsafe"):
+            await build_agent_components(
+                target="10.0.0.1",
+                scope=["10.0.0.1"],
+                model="gpt-4o-mini",
+                docker=False,
+                no_rag=True,
+                no_mcp=True,
+            )
+
+    @pytest.mark.asyncio
+    async def test_initializer_warns_and_allows_local_with_unsafe_local(self, monkeypatch, caplog):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        progress_messages = []
+
+        fake_runtime = MagicMock()
+        fake_runtime.start = AsyncMock()
+        fake_local_cls = MagicMock(return_value=fake_runtime)
+
+        import pentestagent.runtime.runtime as runtime_mod
+        monkeypatch.setattr(runtime_mod, "LocalRuntime", fake_local_cls)
+
+        import pentestagent.llm as llm_mod
+        monkeypatch.setattr(llm_mod, "LLM", MagicMock())
+
+        import pentestagent.agents.pa_agent as agent_mod
+        monkeypatch.setattr(agent_mod, "PentestAgentAgent", MagicMock())
+
+        with caplog.at_level(logging.WARNING):
+            await build_agent_components(
+                target="10.0.0.1",
+                scope=["10.0.0.1"],
+                model="gpt-4o-mini",
+                docker=False,
+                unsafe_local=True,
+                no_rag=True,
+                no_mcp=True,
+                on_progress=lambda level, msg: progress_messages.append((level, msg)),
+            )
+
+        assert fake_local_cls.call_count == 1
+        assert fake_local_cls.call_args.kwargs.get("allow_unsafe_local") is True
+        assert any(
+            level == "warning" and "unsafe" in msg.lower()
+            for level, msg in progress_messages
+        ) or any("unsafe" in rec.message.lower() for rec in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_run_cli_rejects_local_without_unsafe_local(self, monkeypatch):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        with pytest.raises(RuntimeError, match="unsafe"):
+            await run_cli(
+                target="10.0.0.1",
+                model="gpt-4o-mini",
+                task="test",
+                use_docker=False,
+            )
+
+    @pytest.mark.asyncio
+    async def test_run_cli_defaults_to_docker_runtime(self, monkeypatch):
+        fake_runtime = MagicMock()
+        fake_runtime.start = AsyncMock()
+        fake_runtime.stop = AsyncMock()
+        fake_docker_cls = MagicMock(return_value=fake_runtime)
+
+        import pentestagent.runtime.docker_runtime as docker_mod
+        monkeypatch.setattr(docker_mod, "DockerRuntime", fake_docker_cls)
+
+        import pentestagent.llm as llm_mod
+        monkeypatch.setattr(llm_mod, "LLM", MagicMock())
+
+        async def _empty_loop(_msg):
+            if False:
+                yield None
+
+        fake_agent = MagicMock()
+        fake_agent.agent_loop = _empty_loop
+        import pentestagent.agents.pa_agent as agent_mod
+        monkeypatch.setattr(agent_mod, "PentestAgentAgent", MagicMock(return_value=fake_agent))
+
+        # Patch Path.exists to skip RAG indexing
+        monkeypatch.setattr(Path, "exists", lambda self: False)
+
+        await run_cli(target="10.0.0.1", model="gpt-4o-mini", task="test")
+
+        assert fake_docker_cls.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_run_cli_warns_and_allows_local_with_unsafe_local(self, monkeypatch, caplog):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        fake_runtime = MagicMock()
+        fake_runtime.start = AsyncMock()
+        fake_runtime.stop = AsyncMock()
+        fake_local_cls = MagicMock(return_value=fake_runtime)
+
+        import pentestagent.runtime.runtime as runtime_mod
+        monkeypatch.setattr(runtime_mod, "LocalRuntime", fake_local_cls)
+
+        import pentestagent.llm as llm_mod
+        monkeypatch.setattr(llm_mod, "LLM", MagicMock())
+
+        async def _empty_loop(_msg):
+            if False:
+                yield None
+
+        fake_agent = MagicMock()
+        fake_agent.agent_loop = _empty_loop
+        import pentestagent.agents.pa_agent as agent_mod
+        monkeypatch.setattr(agent_mod, "PentestAgentAgent", MagicMock(return_value=fake_agent))
+
+        monkeypatch.setattr(Path, "exists", lambda self: False)
+
+        with caplog.at_level(logging.WARNING):
+            await run_cli(
+                target="10.0.0.1",
+                model="gpt-4o-mini",
+                task="test",
+                use_docker=False,
+                unsafe_local=True,
+            )
+
+        assert fake_local_cls.call_count == 1
+        assert fake_local_cls.call_args.kwargs.get("allow_unsafe_local") is True
+        assert any("unsafe" in rec.message.lower() for rec in caplog.records)
