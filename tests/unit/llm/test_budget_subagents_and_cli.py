@@ -5,6 +5,7 @@ import importlib
 import os
 import sys
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -368,3 +369,90 @@ async def test_tui_displays_budget_stop_reason_without_claiming_task_complete():
 
     assert fake_tui._last_budget_stop_reason == "MAX_COST_USD reached ($1.00 / $1.00)"
     assert any("MAX_COST_USD reached ($1.00 / $1.00)" in m for m in system_messages)
+
+
+# ---------------------------------------------------------------------------
+# Cycle 3: cross-process ledger fails closed on corruption/read errors (HIGH-6)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("corrupt_content", ["{broken json", "[]"])
+def test_corrupt_ledger_fails_closed_without_overwriting(tmp_path, corrupt_content):
+    from pentestagent.llm.budget import BudgetExceededError
+
+    ledger = tmp_path / "ledger.json"
+    breaker = BudgetCircuitBreaker(
+        global_limits=BudgetLimits(max_cost_usd=1.0, max_steps=10),
+        ledger_path=ledger,
+    )
+    breaker.ensure_ledger_file()
+    breaker.record_call("openai/gpt-4o-mini", prompt_tokens=1000, completion_tokens=500)
+
+    ledger.write_text(corrupt_content, encoding="utf-8")
+
+    # New instance pointing at corrupt ledger must fail closed
+    with pytest.raises(BudgetExceededError) as exc_info:
+        BudgetCircuitBreaker(
+            global_limits=BudgetLimits(max_cost_usd=1.0, max_steps=10),
+            ledger_path=ledger,
+        )
+    assert exc_info.value.limit_type == "ledger_corrupted"
+
+    # Existing instance operations must also fail closed
+    with pytest.raises(BudgetExceededError) as exc_snap:
+        breaker.snapshot()
+    assert exc_snap.value.limit_type == "ledger_corrupted"
+
+    with pytest.raises(BudgetExceededError) as exc_chk:
+        breaker.check_before_call(model="openai/gpt-4o-mini")
+    assert exc_chk.value.limit_type == "ledger_corrupted"
+
+    with pytest.raises(BudgetExceededError) as exc_rec:
+        breaker.record_call("openai/gpt-4o-mini", prompt_tokens=10, completion_tokens=10)
+    assert exc_rec.value.limit_type == "ledger_corrupted"
+
+    # Corrupt file must NOT be overwritten or reset to empty records
+    assert ledger.read_text(encoding="utf-8") == corrupt_content
+
+
+def test_unreadable_ledger_oserror_fails_closed(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from pentestagent.llm.budget import BudgetExceededError
+
+    ledger = tmp_path / "ledger.json"
+    breaker = BudgetCircuitBreaker(
+        global_limits=BudgetLimits(max_cost_usd=1.0, max_steps=10),
+        ledger_path=ledger,
+    )
+    breaker.ensure_ledger_file()
+    orig_content = ledger.read_text(encoding="utf-8")
+
+    orig_read_text = Path.read_text
+
+    def _boom_read(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == ledger:
+            raise OSError("permission denied")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _boom_read)
+
+    with pytest.raises(BudgetExceededError) as exc_info:
+        breaker.check_before_call(model="openai/gpt-4o-mini")
+    assert exc_info.value.limit_type == "ledger_corrupted"
+
+    monkeypatch.undo()
+    assert ledger.read_text(encoding="utf-8") == orig_content
+
+
+def test_missing_ledger_path_initializes_cleanly(tmp_path):
+    ledger = tmp_path / "fresh_ledger.json"
+    assert not ledger.exists()
+
+    breaker = BudgetCircuitBreaker(
+        global_limits=BudgetLimits(max_cost_usd=1.0, max_steps=5),
+        ledger_path=ledger,
+    )
+    snap = breaker.snapshot()
+    assert snap.total_cost_usd == 0.0
+    assert snap.total_steps == 0
