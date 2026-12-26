@@ -14,6 +14,7 @@ Covers:
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -310,3 +311,53 @@ class TestStaticSecurityAudit:
                 for kw in node.keywords:
                     if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
                         raise AssertionError(f"Forbidden shell=True at line {node.lineno}")
+
+
+class TestStdioTransportOverrunAndPackaging:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            asyncio.LimitOverrunError("Separator is not found, and chunk exceed the limit", 1024),
+            ValueError("Separator is not found, and chunk exceed the limit"),
+        ],
+    )
+    async def test_stdio_transport_send_wraps_overrun_errors_cleanly(
+        self, exc: Exception
+    ) -> None:
+        from unittest.mock import AsyncMock, MagicMock
+
+        from pentestagent.mcp.transport import StdioTransport
+
+        transport = StdioTransport(command="dummy", args=[], env={})
+        fake_stdin = MagicMock()
+        fake_stdin.write = MagicMock()
+        fake_stdin.drain = AsyncMock()
+        fake_stdout = MagicMock()
+        fake_stdout.readline = AsyncMock(side_effect=exc)
+        transport.process = MagicMock(stdin=fake_stdin, stdout=fake_stdout)
+
+        with pytest.raises(RuntimeError, match="buffer limit"):
+            await transport.send({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+
+    def test_pyproject_packages_mcp_servers_and_entry_point_without_new_deps(self) -> None:
+        import tomllib
+
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+
+        scripts = data["project"]["scripts"]
+        assert (
+            scripts.get("blackwall-ad-guardian-mcp")
+            == "mcp_servers.ad_guardian_mcp:main"
+        )
+
+        wheel_pkgs = data["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"]
+        assert "pentestagent" in wheel_pkgs
+        assert "mcp_servers" in wheel_pkgs
+
+        sdist_inc = data["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]
+        assert "mcp_servers/**" in sdist_inc
+
+        # Must not add any new runtime dependencies beyond a24cf37 baseline
+        assert len(data["project"]["dependencies"]) == 22

@@ -259,4 +259,5 @@ class TestStdioExampleConfig:
         srv = servers[0]
         assert srv["name"] == "ad-guardian"
         assert srv["type"] == "stdio"
-        assert "mcp_servers/ad_guardian_mcp.py" in srv["args"]
+        assert srv["command"] == "blackwall-ad-guardian-mcp"
+        assert srv["args"] == []

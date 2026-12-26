@@ -386,3 +386,105 @@ class TestAdgAttachPoc:
             )
 
         assert FactStore(isolated_db).query_findings() == []
+
+
+class TestAdgSuggestRemediationWireCap:
+    def test_large_script_pair_is_omitted_under_512kb_jsonrpc_cap(
+        self, tmp_path: Path
+    ) -> None:
+        from mcp_servers.ad_guardian_mcp import AdGuardianMCPServer
+
+        big_rem = "# " + ("A" * (300 * 1024)) + "\n"
+        big_rb = "# " + ("B" * (300 * 1024)) + "\n"
+        audit_path, _, _ = _setup_audit_with_remediation(
+            tmp_path, remediate_text=big_rem, rollback_text=big_rb
+        )
+        server = AdGuardianMCPServer(
+            AdGuardianService(AdGuardianConfig(workdir=tmp_path / "work"))
+        )
+        server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "adg_run_audit",
+                    "arguments": {"audit_result_path": str(audit_path)},
+                },
+            }
+        )
+        rpc_resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "adg_suggest_remediation",
+                    "arguments": {"rule_id": "AD-001", "include_scripts": True},
+                },
+            }
+        )
+        assert rpc_resp is not None
+        wire_bytes = (
+            json.dumps(rpc_resp, ensure_ascii=False, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        assert len(wire_bytes) <= 512 * 1024
+
+        payload = json.loads(rpc_resp["result"]["content"][0]["text"])
+        assert payload["integrity_verified"] is True
+        assert payload["execution_performed"] is False
+        assert payload["requires_human_review"] is True
+        assert payload["scripts_included"] is False
+        assert payload["truncated_for_size"] is True
+        assert "remediate_script_content" not in payload
+        assert "rollback_script_content" not in payload
+        assert "512" in payload.get("warning", "")
+
+    def test_heavy_json_escaping_pair_is_omitted_under_512kb_cap(
+        self, tmp_path: Path
+    ) -> None:
+        from mcp_servers.ad_guardian_mcp import AdGuardianMCPServer
+
+        # ~180 KB raw per file with quotes/backslashes expands past 512 KB after double JSON escaping
+        escaped_rem = "# " + ('\\"\\' * (60 * 1024)) + "\n"
+        escaped_rb = "# " + ('\\"\\' * (60 * 1024)) + "\n"
+        audit_path, _, _ = _setup_audit_with_remediation(
+            tmp_path, remediate_text=escaped_rem, rollback_text=escaped_rb
+        )
+        server = AdGuardianMCPServer(
+            AdGuardianService(AdGuardianConfig(workdir=tmp_path / "work"))
+        )
+        server.dispatch_tool("adg_run_audit", {"audit_result_path": str(audit_path)})
+        rpc_resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "adg_suggest_remediation",
+                    "arguments": {"rule_id": "AD-001", "include_scripts": True},
+                },
+            }
+        )
+        assert rpc_resp is not None
+        wire_bytes = (
+            json.dumps(rpc_resp, ensure_ascii=False, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        assert len(wire_bytes) <= 512 * 1024
+        payload = json.loads(rpc_resp["result"]["content"][0]["text"])
+        assert payload["scripts_included"] is False
+        assert payload["truncated_for_size"] is True
+        assert payload["integrity_verified"] is True
+
+    def test_small_valid_script_pair_included_and_not_truncated(
+        self, tmp_path: Path
+    ) -> None:
+        audit_path, _, _ = _setup_audit_with_remediation(tmp_path)
+        svc = AdGuardianService(AdGuardianConfig(workdir=tmp_path / "work"))
+        svc.run_audit(audit_result_path=str(audit_path))
+        res = svc.suggest_remediation("AD-001", include_scripts=True)
+        assert res["scripts_included"] is True
+        assert res["truncated_for_size"] is False
+        assert res["integrity_verified"] is True
+        assert "remediate_script_content" in res
+        assert "rollback_script_content" in res
