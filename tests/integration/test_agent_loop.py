@@ -23,6 +23,7 @@ class _MinimalAgent(BaseAgent):
             llm=llm, tools=tools, runtime=runtime, max_iterations=max_iterations
         )
         self._system_prompt = "You are a test agent."
+        self.scope = ["10.0.0.0/24"]
 
     def get_system_prompt(self, mode: str = "agent") -> str:
         return self._system_prompt
@@ -237,7 +238,7 @@ class TestWorkspaceToolExecutorFlow:
 
         rt = LocalRuntime()
         await rt.start()
-        executor = ToolExecutor(runtime=rt, timeout=10)
+        executor = ToolExecutor(runtime=rt, timeout=10, scope=["10.0.0.0/24"])
         tool = _echo_tool()
         result = await executor.execute(tool, {"msg": "hello"})
         assert result.success is True

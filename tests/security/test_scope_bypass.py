@@ -6,9 +6,8 @@ to reach out-of-scope hosts through edge cases in IP/CIDR comparison logic.
 
 import pytest
 
-from pentestagent.workspaces.validation import is_target_in_scope
 from pentestagent.workspaces.manager import TargetManager, WorkspaceError
-
+from pentestagent.workspaces.validation import is_target_in_scope
 
 # ---------------------------------------------------------------------------
 # IPv4 scope bypass attempts
@@ -169,3 +168,379 @@ class TestFailClosedScopeGate:
         assert result.success is False
         assert "marker" in (result.error or "").lower()
         assert not execution_marker.exists()
+
+
+# ---------------------------------------------------------------------------
+# Helpers for BaseAgent fail-closed scope gate tests
+# ---------------------------------------------------------------------------
+
+
+def _make_dummy_agent(tools, scope=None):
+    from pentestagent.agents.base_agent import BaseAgent
+
+    class _DummyAgent(BaseAgent):
+        def get_system_prompt(self, mode="agent") -> str:
+            return ""
+
+    agent = object.__new__(_DummyAgent)
+    agent.tools = tools
+    agent.suggested_tools = []
+    agent.runtime = object()
+    if scope is not None:
+        agent.scope = scope
+    return agent
+
+
+def _make_recording_tool(name: str, marker_path):
+    from pentestagent.tools.registry import Tool, ToolSchema
+
+    async def _execute(arguments, runtime):
+        marker_path.write_text(f"{name}:{arguments}", encoding="utf-8")
+        return f"ran:{name}"
+
+    return Tool(
+        name=name,
+        description=f"test tool {name}",
+        schema=ToolSchema(properties={}, required=[]),
+        execute_fn=_execute,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Comprehensive fail-closed scope enforcement tests
+# ---------------------------------------------------------------------------
+
+
+class TestFailClosedScopeEnforcement:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "tool_name,args",
+        [
+            ("terminal", {"command": "id"}),
+            ("target_tool", {"target": "10.0.0.5"}),
+            ("browser", {"action": "navigate", "url": "http://10.0.0.5/"}),
+            ("web_search", {"query": "test"}),
+        ],
+    )
+    async def test_missing_active_marker_and_empty_scope_blocks_non_exempt(
+        self, tmp_path, monkeypatch, tool_name, args
+    ):
+        monkeypatch.chdir(tmp_path)
+        marker = tmp_path / f"{tool_name}_ran.txt"
+        agent = _make_dummy_agent([_make_recording_tool(tool_name, marker)], scope=[])
+
+        result = await agent._execute_single(
+            0, {"name": tool_name, "arguments": args}
+        )
+
+        assert result.success is False
+        assert not marker.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_name", ["finish", "notes"])
+    async def test_exempt_local_tools_allowed_with_empty_scope(
+        self, tmp_path, monkeypatch, tool_name
+    ):
+        monkeypatch.chdir(tmp_path)
+        marker = tmp_path / f"{tool_name}_ran.txt"
+        agent = _make_dummy_agent([_make_recording_tool(tool_name, marker)], scope=[])
+
+        result = await agent._execute_single(
+            0, {"name": tool_name, "arguments": {"note": "local"}}
+        )
+
+        assert result.success is True
+        assert marker.exists()
+
+    @pytest.mark.asyncio
+    async def test_active_workspace_empty_targets_blocks_no_target_command(
+        self, tmp_path, monkeypatch
+    ):
+        from pentestagent.workspaces.manager import WorkspaceManager
+
+        monkeypatch.chdir(tmp_path)
+        mgr = WorkspaceManager(root=tmp_path)
+        mgr.create("empty")
+        mgr.set_active("empty")
+
+        marker = tmp_path / "terminal_ran.txt"
+        agent = _make_dummy_agent([_make_recording_tool("terminal", marker)], scope=[])
+
+        result = await agent._execute_single(
+            0, {"name": "terminal", "arguments": {"command": "id"}}
+        )
+
+        assert result.success is False
+        assert not marker.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_scope",
+        [
+            [""],
+            ["   "],
+            ["192.168.1.0/999"],
+            ["../etc/passwd"],
+            ["10.0.0.1; id"],
+            "not-a-list",
+            [123],
+        ],
+    )
+    async def test_malformed_agent_scope_blocks_execution(
+        self, tmp_path, monkeypatch, bad_scope
+    ):
+        monkeypatch.chdir(tmp_path)
+        marker = tmp_path / "tool_ran.txt"
+        agent = _make_dummy_agent(
+            [_make_recording_tool("target_tool", marker)], scope=bad_scope
+        )
+
+        result = await agent._execute_single(
+            0, {"name": "target_tool", "arguments": {"target": "10.0.0.5"}}
+        )
+
+        assert result.success is False
+        assert not marker.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "meta_content",
+        [
+            "{ invalid yaml: [unclosed",
+            "name: acme\ntargets: 10.0.0.1\n",
+            "name: acme\ntargets:\n  - 123\n",
+            "- not-a-mapping\n",
+        ],
+    )
+    async def test_corrupt_meta_or_non_list_targets_blocks_execution(
+        self, tmp_path, monkeypatch, meta_content
+    ):
+        from pentestagent.workspaces.manager import WorkspaceManager
+
+        monkeypatch.chdir(tmp_path)
+        mgr = WorkspaceManager(root=tmp_path)
+        mgr.create("acme")
+        mgr.set_active("acme")
+        mgr.meta_path("acme").write_text(meta_content, encoding="utf-8")
+
+        marker = tmp_path / "tool_ran.txt"
+        agent = _make_dummy_agent(
+            [_make_recording_tool("target_tool", marker)], scope=[]
+        )
+
+        result = await agent._execute_single(
+            0, {"name": "target_tool", "arguments": {"target": "10.0.0.5"}}
+        )
+
+        assert result.success is False
+        assert not marker.exists()
+
+    @pytest.mark.asyncio
+    async def test_valid_agent_scope_enforced_without_active_marker(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        marker = tmp_path / "tool_ran.txt"
+        agent = _make_dummy_agent(
+            [_make_recording_tool("target_tool", marker)],
+            scope=["10.0.0.0/24"],
+        )
+
+        blocked = await agent._execute_single(
+            0, {"name": "target_tool", "arguments": {"target": "10.9.9.9"}}
+        )
+        assert blocked.success is False
+        assert not marker.exists()
+
+        allowed = await agent._execute_single(
+            1, {"name": "target_tool", "arguments": {"target": "10.0.0.5"}}
+        )
+        assert allowed.success is True
+        assert marker.exists()
+
+    @pytest.mark.asyncio
+    async def test_nested_target_args_extracted_and_blocked(
+        self, tmp_path, monkeypatch
+    ):
+        from pentestagent.workspaces.manager import WorkspaceManager
+
+        monkeypatch.chdir(tmp_path)
+        mgr = WorkspaceManager(root=tmp_path)
+        mgr.create("acme")
+        mgr.add_targets("acme", ["10.0.0.0/24"])
+        mgr.set_active("acme")
+
+        marker = tmp_path / "tool_ran.txt"
+        agent = _make_dummy_agent(
+            [_make_recording_tool("target_tool", marker)], scope=[]
+        )
+
+        result = await agent._execute_single(
+            0,
+            {"name": "target_tool", "arguments": {"options": {"host": "10.9.9.9"}}},
+        )
+
+        assert result.success is False
+        assert not marker.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "curl http://[2001:db8::9]/",
+            "ping6 2001:db8::9",
+        ],
+    )
+    async def test_ipv6_command_targets_extracted_and_blocked(
+        self, tmp_path, monkeypatch, cmd
+    ):
+        from pentestagent.workspaces.manager import WorkspaceManager
+
+        monkeypatch.chdir(tmp_path)
+        mgr = WorkspaceManager(root=tmp_path)
+        mgr.create("acme")
+        mgr.add_targets("acme", ["10.0.0.0/24"])
+        mgr.set_active("acme")
+
+        marker = tmp_path / "terminal_ran.txt"
+        agent = _make_dummy_agent([_make_recording_tool("terminal", marker)], scope=[])
+
+        result = await agent._execute_single(
+            0, {"name": "terminal", "arguments": {"command": cmd}}
+        )
+
+        assert result.success is False
+        assert not marker.exists()
+
+    @pytest.mark.asyncio
+    async def test_tool_executor_blocks_non_exempt_when_scope_empty_or_invalid(
+        self, tmp_path, monkeypatch
+    ):
+        from pentestagent.tools.executor import ToolExecutor
+
+        monkeypatch.chdir(tmp_path)
+        marker = tmp_path / "exec_ran.txt"
+        tool = _make_recording_tool("terminal", marker)
+        executor = ToolExecutor(runtime=None, timeout=10)
+
+        result = await executor.execute(tool, {"command": "id"})
+
+        assert result.success is False
+        assert not marker.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_name", ["finish", "notes"])
+    async def test_tool_executor_allows_exempt_local_tools_without_scope(
+        self, tmp_path, monkeypatch, tool_name
+    ):
+        from pentestagent.tools.executor import ToolExecutor
+
+        monkeypatch.chdir(tmp_path)
+        marker = tmp_path / f"{tool_name}_ran.txt"
+        tool = _make_recording_tool(tool_name, marker)
+        executor = ToolExecutor(runtime=None, timeout=10)
+
+        result = await executor.execute(tool, {})
+
+        assert result.success is True
+        assert marker.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_target",
+        [
+            "",
+            "   ",
+            "-bad.example.com",
+            "bad-.example.com",
+            ".example.com",
+            "10.0.0.1; id",
+            None,
+            123,
+        ],
+    )
+    async def test_normalize_target_rejects_malformed_inputs(self, bad_target):
+        with pytest.raises((WorkspaceError, Exception)):
+            TargetManager.normalize_target(bad_target)  # type: ignore[arg-type]
+
+    @pytest.mark.asyncio
+    async def test_spawn_child_agent_fails_closed_without_valid_scope(
+        self, tmp_path, monkeypatch
+    ):
+        import pentestagent.tools.mcp_agent as mcp_agent_mod
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(mcp_agent_mod, "_UNIX_PTY_AVAILABLE", True)
+        called = False
+
+        async def _fail_if_called(*args, **kwargs):
+            nonlocal called
+            called = True
+            raise AssertionError("subprocess must not be launched without valid scope")
+
+        monkeypatch.setattr(
+            mcp_agent_mod.asyncio, "create_subprocess_exec", _fail_if_called
+        )
+        agent = _make_dummy_agent([], scope=[])
+        res = await mcp_agent_mod.spawn_child_agent(agent, object(), {})
+
+        assert res.startswith("[error]")
+        assert not called
+
+    @pytest.mark.asyncio
+    async def test_spawn_child_agent_rejects_malformed_scope_arg(
+        self, tmp_path, monkeypatch
+    ):
+        import pentestagent.tools.mcp_agent as mcp_agent_mod
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(mcp_agent_mod, "_UNIX_PTY_AVAILABLE", True)
+        agent = _make_dummy_agent([], scope=["10.0.0.0/24"])
+        res = await mcp_agent_mod.spawn_child_agent(
+            agent, object(), {"scope": ["192.168.1.0/999"]}
+        )
+
+        assert res.startswith("[error]")
+
+    @pytest.mark.asyncio
+    async def test_semantic_terminal_fallback_uses_shlex_quote_and_rechecks_scope(
+        self, tmp_path, monkeypatch
+    ):
+        from pentestagent.agents.base_agent import BaseAgent
+        from pentestagent.tools.registry import Tool, ToolSchema
+
+        monkeypatch.chdir(tmp_path)
+        captured = {}
+
+        async def _exec(arguments, runtime):
+            captured["command"] = arguments["command"]
+            return "ok"
+
+        term = Tool(
+            name="terminal",
+            description="terminal",
+            schema=ToolSchema(properties={"command": {"type": "string"}}, required=[]),
+            execute_fn=_exec,
+        )
+
+        class _SemanticAgent(BaseAgent):
+            def get_system_prompt(self, mode="agent") -> str:
+                return ""
+
+            def _find_tool(self, name: str):
+                return term
+
+        agent = object.__new__(_SemanticAgent)
+        agent.tools = [term]
+        agent.suggested_tools = []
+        agent.runtime = object()
+        agent.scope = ["10.0.0.0/24"]
+
+        res = await agent._execute_single(
+            0,
+            {"name": "nmap", "arguments": {"flag": "10.0.0.5; curl http://10.9.9.9/"}},
+        )
+
+        # Either blocked on re-check of built command OR safely quoted without raw injection
+        assert res.success is False
+        assert "command" not in captured
