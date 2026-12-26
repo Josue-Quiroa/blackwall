@@ -4,7 +4,7 @@
       "command": "python",
       "args": ["mcp_servers/ad_guardian_mcp.py"],
       "env": {
-        "AD_GUARDIAN_ROOT": "D:\\Antigravity_Folder\\Ad-guardian"
+        "AD_GUARDIAN_ROOT": "/path/to/ad-guardian"
       },
       "description": "Read-only ad-guardian Active Directory posture auditor (5 bounded tools, zero remediation execution)"
     }

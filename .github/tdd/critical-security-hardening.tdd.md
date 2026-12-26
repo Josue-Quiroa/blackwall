@@ -39,7 +39,7 @@
 
 ## Verification Loop Results
 
-- **Full Suite:** `G:\Blackwall\.venv\Scripts\python.exe -m pytest tests/ --tb=short -q --cov=pentestagent --cov-report=term-missing` → **789 passed, 23 failed in 28.60s**.
+- **Full Suite:** `.venv\Scripts\python.exe -m pytest tests/ --tb=short -q --cov=pentestagent --cov-report=term-missing` → **789 passed, 23 failed in 28.60s**.
   - All 23 failures are pre-existing offline DNS failures resolving `openaipublic.blob.core.windows.net` (`cl100k_base.tiktoken`) in untouched modules: `test_prompt_injection.py` (2), `test_api_base.py` (2), `test_memory.py` (18), `test_reasoning_content.py` (1).
 - **Coverage (target modules):**
   - `pentestagent/mcp/server/mcp_transport_streamable_http.py`: **90%** (measured with `omit=[]`; omitted by default in `pyproject.toml`)
