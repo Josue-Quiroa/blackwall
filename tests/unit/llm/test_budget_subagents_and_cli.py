@@ -1,18 +1,16 @@
 """Tests for shared parent/subagent budgets, CLI flags, and minimal TUI stop reason."""
 
 import asyncio
+import importlib
 import os
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
-import importlib
 import pytest
 
 from pentestagent.agents.base_agent import AgentMessage
 from pentestagent.interface.tui import PentestAgentTUI
-
-cli_main = importlib.import_module("pentestagent.interface.main")
 from pentestagent.llm.budget import (
     BudgetCircuitBreaker,
     BudgetExceededError,
@@ -20,6 +18,8 @@ from pentestagent.llm.budget import (
 )
 from pentestagent.mcp.server import mcp_tools
 from pentestagent.tools import mcp_agent
+
+cli_main = importlib.import_module("pentestagent.interface.main")
 
 
 def _clean_env(**overrides: str) -> dict[str, str]:
