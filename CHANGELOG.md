@@ -7,18 +7,24 @@ All notable changes to **Blackwall** (hardened fork of [`GH05TCREW/pentestagent`
 Live-run fixes discovered during the first `v0.1.2` multi-host NHA lab run (`192.168.128.133–137`).
 
 ### Fixed
+- **Concurrent Crew worker plan collision (`ACTIVE_TASK_PLAN`):** Isolated each worker's `TaskPlan` via `contextvars.ContextVar` in `pentestagent/tools/finish/__init__.py` and `BaseAgent._run_loop()`, while reading `agent._task_plan` in `WorkerPool._run_worker()`, preventing parallel workers sharing one hardened `runtime` from clobbering each other's plan steps and looping to `Max iterations reached`.
+- **Crew `Executive Summary` grounded in `FactStore`:** Updated `finish_fn` (`pentestagent/agents/crew/tools.py`) to inject `render_facts_summary_for_prompt()` into the synthesis prompt so summaries reconcile with all verified SQLite findings instead of omitting or contradicting them.
 - **TUI `/crew` budget breaker & scope propagation:** Updated `PentestAgentTUI._run_crew_mode()` (`pentestagent/interface/tui.py`) to reuse the active agent's `budget_breaker` (or construct one from CLI flags) instead of silently falling back to `.env`, and to pass `self.target` and the active workspace/agent scope instead of treating the full `/crew` prompt text as `target`/`scope`.
 - **Accurate CLI loop counting (`agent` & `crew`):** Tagged pre-tool thinking messages with `has_tool_calls=True` in `BaseAgent._run_loop()`, exposed `max_iterations` and `{"phase": "iteration"}` / `max_iterations_reached` events on `CrewOrchestrator`, passed `max_iterations=effective_max_loops` to both runners, and updated `pentestagent/interface/cli.py` to count one loop per real LLM turn (and accumulate Crew `phase == "tokens"` usage).
 - **Executive Summary on interrupted runs:** Fixed `print_summary()` and `generate_summary()` in `cli.py` to trigger summary synthesis whenever `has_final_summary` is false (skipping LLM calls on budget cutoffs), include structured facts and recent redacted command output, write the synthesized summary to `findings` so it renders under `## Executive Summary`, and emit a deterministic early-stop note when budget cutoffs occur after executing commands.
 - **Duplicate `--unsafe-local` runtime warning:** Marked `runtime._unsafe_local_warned = True` after the CLI startup warning so `LocalRuntime.execute_command()` does not emit a third duplicate warning on the first command.
 
 ### Added
+- **Beta `--debug` / `--debug-log` JSONL session trace:** Added `pentestagent/interface/debug_log.py` (`DebugSessionLogger`, `PENTESTAGENT_DEBUG_LOG`) wired into `pentestagent run` and `tui` to capture structured lifecycle, worker, tool, error, traceback, and Python log events under `loot/debug/*.jsonl` with recursive secret redaction.
 - **Headless Crew mode flag:** Added `--mode {agent,crew}` to `pentestagent run` so custom multi-host tasks can invoke `CrewOrchestrator` directly without requiring a playbook or the TUI.
 - **Full scope injection for `CrewOrchestrator`:** Rendered `## In-Scope Targets` in `pa_crew.jinja` and added the full `Scope:` list to the orchestrator's initial task message.
 
 ### Changed
+- **Real-time Crew worker telemetry & appendix:** Updated `WorkerPool._run_worker()`, `cli.py`, and `tui.py` to emit redacted `thinking` snippets and every worker tool call (command, exit code, result, iteration) instead of only the first call per tool name, logging full worker commands with `[agent-N]` labels in the report's `## Technical Command Appendix`.
+- **Markdown report polish:** Demoted `#`/`##` headings inside `## Executive Summary` to `###`/`####` outside fenced code blocks (`_demote_summary_headings()` in `cli.py`); added a severity breakdown summary line and collapsible `<details>` block for `[INFO]` findings under `## Verified Findings`; sorted `## Discovered Hosts & Services` naturally by IPv4/IPv6 and normalized `in_scope` to `in-scope` (`pentestagent/store/report.py`).
 - **Report command appendix truncation:** Raised per-command output truncation in `<details>` blocks from `2,000` to `8,000` characters.
 - **Incremental fact recording prompt:** Updated `pentestagent/agents/prompts/pa_agent.jinja` to instruct agents to persist hosts/services via `record_fact` right after discovery/enumeration phases and record verified findings as soon as confirmed.
+- **Documentation refresh:** Updated `README.md`, `CLAUDE.md`, `docs/architecture.md`, `docs/cli-and-configuration.md`, and `docs/testing-and-verification.md` to reflect `v0.1.2`, unreleased live-lab fixes, beta debug tracing, and current test counts.
 
 ## [v0.1.2-blackwall-hardened] - 2026-12-29
 

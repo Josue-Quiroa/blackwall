@@ -82,3 +82,32 @@ def test_report_orders_facts_before_appendix_excludes_internal_and_redacts():
     assert "All steps complete" not in report
     assert "sk-nano-secret999999999" not in report
     assert "OPENAI_API_KEY=[REDACTED]" in report
+
+
+def test_report_demotes_summary_headings_outside_code_fences():
+    summary = (
+        "# Defensive Posture Summary\n\n"
+        "## Host Profiles\n\n"
+        "### Details\n\n"
+        "```bash\n"
+        "# comment inside code block stays untouched\n"
+        "nmap -sV 192.168.128.133\n"
+        "```\n"
+    )
+    report = _render_cli_report(
+        target="192.168.128.133",
+        task_msg="Check headings",
+        start_time=time.time() - 5,
+        tool_log=[],
+        findings=[summary],
+        stopped_reason=None,
+        total_tokens=10,
+        budget_breaker=None,
+    )
+
+    assert "\n# Defensive Posture Summary" not in report
+    assert "\n## Host Profiles" not in report
+    assert "### Defensive Posture Summary" in report
+    assert "#### Host Profiles" in report
+    assert "##### Details" in report
+    assert "# comment inside code block stays untouched" in report

@@ -326,3 +326,74 @@ class TestCliAndTuiReportIntegration:
         report_text = reports[0].read_text(encoding="utf-8")
         assert "## Verified Findings" in report_text
         assert "## Unverified Findings / Hypotheses" in report_text
+
+
+class TestReportSummaryAndSorting:
+    def test_verified_severity_summary_and_collapsible_info(
+        self, isolated_report_env
+    ):
+        _, db_path, _ = isolated_report_env
+        store = FactStore(db_path)
+        store.upsert_finding(
+            "SMB signing disabled",
+            "medium",
+            "192.168.128.136",
+            status="confirmed",
+            verified=True,
+            evidence_cmd="netexec smb 192.168.128.136",
+            evidence_output="signing:False",
+        )
+        store.upsert_finding(
+            "IIS banner disclosure",
+            "info",
+            "192.168.128.133",
+            status="confirmed",
+            verified=True,
+            evidence_cmd="curl -sI http://192.168.128.133/",
+            evidence_output="Server: Microsoft-IIS/10.0",
+        )
+        store.upsert_finding(
+            "RDP NTLM disclosure",
+            "info",
+            "192.168.128.134",
+            status="confirmed",
+            verified=True,
+            evidence_cmd="nmap --script rdp-ntlm-info -p 3389 192.168.128.134",
+            evidence_output="Target_Name: ACADEMY",
+        )
+
+        md = render_facts_markdown(store)
+        assert (
+            "**Summary:** 3 verified (0 Critical · 0 High · 1 Medium · 0 Low · 2 Info)"
+            in md
+        )
+        idx_med = md.index("SMB signing disabled")
+        idx_details = md.index("<summary>Informational Findings (2)</summary>")
+        idx_info1 = md.index("IIS banner disclosure")
+        idx_info2 = md.index("RDP NTLM disclosure")
+        assert idx_med < idx_details < idx_info1 < idx_info2
+        assert "</details>" in md
+
+    def test_hosts_sorted_by_ip_and_scope_normalized(self, isolated_report_env):
+        _, db_path, _ = isolated_report_env
+        store = FactStore(db_path)
+        store.upsert_host("192.168.128.137", scope_tag="in_scope")
+        store.upsert_host("192.168.128.133", scope_tag="dc-vil.ninja.hack")
+        store.upsert_host("192.168.128.135", scope_tag="in-scope")
+        store.upsert_host("192.168.128.134", scope_tag="dc-ac.academy.ninja.lan")
+        store.upsert_host("192.168.128.10", scope_tag="in_scope")
+
+        md = render_facts_markdown(store)
+        hosts_section = md.split("## Discovered Hosts & Services", 1)[1].split(
+            "## Discovered Credentials (Redacted)", 1
+        )[0]
+        positions = [
+            hosts_section.index("`192.168.128.10`"),
+            hosts_section.index("`192.168.128.133`"),
+            hosts_section.index("`192.168.128.134`"),
+            hosts_section.index("`192.168.128.135`"),
+            hosts_section.index("`192.168.128.137`"),
+        ]
+        assert positions == sorted(positions)
+        assert "| in_scope |" not in hosts_section
+        assert "| in-scope |" in hosts_section

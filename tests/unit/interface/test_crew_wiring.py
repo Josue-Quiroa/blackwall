@@ -190,3 +190,135 @@ def test_cli_run_parses_and_forwards_mode_crew(monkeypatch):
     assert captured_cli["mode"] == "crew"
     assert captured_cli["target"] == "192.168.128.133"
     assert captured_cli["task"] == "audit all hosts"
+
+
+@pytest.mark.asyncio
+async def test_crew_finish_tool_injects_fact_store_findings_into_prompt(
+    tmp_path, monkeypatch
+):
+    from pentestagent.agents.crew.tools import create_crew_tools
+    from pentestagent.store import FactStore, set_facts_db_path
+
+    db_path = tmp_path / "crew_facts.db"
+    set_facts_db_path(db_path)
+    try:
+        store = FactStore(db_path)
+        store.upsert_finding(
+            "SMB signing disabled on SHARE",
+            "medium",
+            "192.168.128.136",
+            status="confirmed",
+            verified=True,
+            evidence_cmd="netexec smb 192.168.128.136",
+            evidence_output="signing:False",
+            source_tool="netexec",
+        )
+
+        fake_worker = SimpleNamespace(
+            id="agent-0", task="audit", result="DC-AC checked.", error=None
+        )
+        fake_pool = MagicMock()
+        fake_pool.wait_for = AsyncMock(return_value={})
+        fake_pool.get_workers = MagicMock(return_value=[fake_worker])
+        fake_pool.finish_tokens = 0
+
+        captured_prompt: list[str] = []
+
+        async def _fake_generate(system_prompt, messages, tools):
+            captured_prompt.append(messages[0]["content"])
+            return SimpleNamespace(
+                content="### Summary\nVerified SMB signing gap on .136.",
+                usage={"total_tokens": 42},
+            )
+
+        fake_llm = MagicMock()
+        fake_llm.generate = AsyncMock(side_effect=_fake_generate)
+
+        crew_tools = create_crew_tools(fake_pool, fake_llm)
+        finish_tool = next(t for t in crew_tools if t.name == "finish")
+        result = await finish_tool.execute({"context": "lab audit"}, MagicMock())
+
+        assert "Verified SMB signing gap" in result
+        assert "Recorded Structured Facts" in captured_prompt[0]
+        assert "SMB signing disabled on SHARE" in captured_prompt[0]
+        assert fake_pool.finish_tokens == 42
+    finally:
+        set_facts_db_path(None)
+
+
+@pytest.mark.asyncio
+async def test_cli_crew_logs_repeated_worker_commands_in_appendix(monkeypatch, tmp_path):
+    from pentestagent.interface.cli import run_cli
+
+    fake_rt = MagicMock()
+    fake_rt.start = AsyncMock()
+    fake_rt.stop = AsyncMock()
+    import pentestagent.runtime.docker_runtime as docker_mod
+
+    monkeypatch.setattr(docker_mod, "DockerRuntime", MagicMock(return_value=fake_rt))
+
+    fake_llm = MagicMock()
+    import pentestagent.llm as llm_mod
+
+    monkeypatch.setattr(llm_mod, "LLM", MagicMock(return_value=fake_llm))
+
+    import pentestagent.store as store_mod
+
+    monkeypatch.setattr(store_mod, "get_facts_db_path", lambda: tmp_path / "missing.db")
+
+    class _FakeCrew:
+        def __init__(self, **kwargs):
+            self.on_worker_event = kwargs["on_worker_event"]
+
+        async def run(self, _task):
+            yield {"phase": "starting"}
+            yield {"phase": "iteration", "iteration": 1}
+            self.on_worker_event(
+                "agent-0",
+                "tool",
+                {
+                    "tool": "terminal",
+                    "command": "nmap -sn 192.168.128.133",
+                    "result": "Exit Code: 0\nHost is up",
+                    "error": "",
+                    "exit_code": 0,
+                    "iteration": 1,
+                    "max_iterations": 30,
+                },
+            )
+            self.on_worker_event(
+                "agent-0",
+                "tool",
+                {
+                    "tool": "terminal",
+                    "command": "netexec smb 192.168.128.136",
+                    "result": "Exit Code: 0\nsigning:False\nOPENAI_API_KEY=sk-nano-leak999999",
+                    "error": "",
+                    "exit_code": 0,
+                    "iteration": 2,
+                    "max_iterations": 30,
+                },
+            )
+            yield {"phase": "complete", "report": "### Summary\nDone."}
+
+    import pentestagent.agents.crew as crew_mod
+
+    monkeypatch.setattr(crew_mod, "CrewOrchestrator", _FakeCrew)
+
+    report_path = tmp_path / "crew_appendix.md"
+    await run_cli(
+        target="192.168.128.133",
+        model="gpt-4o-mini",
+        task="audit",
+        mode="crew",
+        report=str(report_path),
+        no_mcp=True,
+    )
+
+    report = report_path.read_text(encoding="utf-8")
+    assert "| **Execution Commands** | 2 |" in report
+    assert "[agent-0] terminal" in report
+    assert "nmap -sn 192.168.128.133" in report
+    assert "netexec smb 192.168.128.136" in report
+    assert "sk-nano-leak999999" not in report
+    assert "OPENAI_API_KEY=[REDACTED]" in report

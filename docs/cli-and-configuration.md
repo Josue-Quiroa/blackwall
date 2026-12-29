@@ -5,7 +5,7 @@
 All commands, flags, defaults, and environment variables below are taken directly from `pyproject.toml`, `pentestagent/interface/main.py`, `pentestagent/config/`, `docker-compose.yml`, and `.env.example`.
 
 > [!NOTE]
-> CLI flags and environment behavior are documented from static code inspection and offline tests. Live execution against Docker, LLM APIs, and AD labs is pending — see [Live Validation Checklist](testing-and-verification.md#live-validation-checklist).
+> CLI flags and environment behavior reflect the current codebase (`v0.1.2-blackwall-hardened` plus unreleased live-lab fixes). Live NanoGPT + VMware AD lab runs have exercised `run`, `--targets-file`, `--mode crew`, `FactStore`, and `BudgetCircuitBreaker`; Docker daemon, live `ad-guardian` engine, and SSE smoke tests remain pending — see [Live Validation Checklist](testing-and-verification.md#live-validation-checklist).
 
 ---
 
@@ -35,16 +35,19 @@ Defined under `[project.scripts]` in `pyproject.toml`:
 | `--max-steps` | `None` | Hard maximum LLM generation steps (overrides `MAX_STEPS`) |
 | `--pricing-file` | `None` | Path to JSON pricing override file (overrides `PENTESTAGENT_PRICING_FILE`) |
 | `--facts-db` | `None` | Path to SQLite `FactStore` DB (overrides `PENTESTAGENT_FACTS_DB`) |
+| `--debug` | `False` | Enable beta diagnostic JSONL trace under `loot/debug/` (secrets redacted) |
+| `--debug-log` | `None` | Write beta diagnostic JSONL trace to a specific path (overrides `PENTESTAGENT_DEBUG_LOG`) |
 
 ### `run` Specific Flags
 
 | Flag / Arg | Default | Description |
 | :--- | :--- | :--- |
 | `task` (positional) | `[]` | Task prompt (required unless `--playbook` is passed) |
+| `--mode` | `agent` (or playbook mode) | Execution mode: `agent` (single-agent) or `crew` (multi-agent orchestrator with full-scope injection and live worker telemetry) |
 | `--targets-file` | `None` | Path to UTF-8 file of in-scope IPs/CIDRs/hostnames (one per line; `#` comments ignored) |
 | `--scope` | `None` | Additional in-scope targets/CIDRs (repeat flag or comma-separated) |
 | `-r`, `--report` | `None` | Generate executive-first Markdown report; omit value for `auto` (`loot/reports/<target>_<timestamp>.md`) |
-| `--max-loops` | `30` | Maximum agent iterations (`AGENT_MAX_ITERATIONS`; overridden by playbook `max_loops` if set) |
+| `--max-loops` | `30` (`50` for `crew`) | Maximum real LLM loop iterations (`AGENT_MAX_ITERATIONS` / `ORCHESTRATOR_MAX_ITERATIONS`; overridden by playbook `max_loops` if set) |
 | `--no-mcp` | `False` | Skip connecting external servers configured in `mcp_servers.json` |
 
 ### `mcp_server` Flags
@@ -111,9 +114,9 @@ Defined under `[project.scripts]` in `pyproject.toml`:
 | **`web_search`** | Checked | Tavily web search (requires `TAVILY_API_KEY`) |
 | **`spawn_mcp_agent`** | Checked | Spawns child PentestAgent MCP server over STDIO with propagated ledger and facts DB |
 | **`notes`** | Exempt | Saves findings/system notes to `loot/notes.json` |
-| **`record_fact`** | Exempt | Upserts `host`, `service`, redacted `credential`, or `finding` in SQLite `FactStore` |
+| **`record_fact`** | Exempt | Upserts `host` (with optional `services=[...]`), `service`, redacted `credential`, `finding`, or `entity="batch"` (max 50 records) in SQLite `FactStore` |
 | **`query_facts`** | Exempt | Queries the local SQLite `FactStore` |
-| **`finish`** | Exempt | Tracks plan steps and signals task completion |
+| **`finish`** | Exempt | Tracks per-task plan steps (`step_id`, `step_ids`, `complete_all=true`) using `ContextVar`-isolated `ACTIVE_TASK_PLAN` and signals task completion |
 
 ---
 
@@ -158,7 +161,8 @@ Defined under `[project.scripts]` in `pyproject.toml`:
 | **`PENTESTAGENT_MCP_TOKEN`** | Required for SSE | Bearer token (`>= 32` chars after stripping) for `mcp_server --type sse` |
 | **`PENTESTAGENT_AGENT_MAX_ITERATIONS`** | `30` | Default max loops for single-agent mode |
 | **`PENTESTAGENT_ORCHESTRATOR_MAX_ITERATIONS`** | `50` | Default max loops for Crew orchestrator |
-| **`PENTESTAGENT_DEBUG`** | `false` | Enables debug logging |
+| **`PENTESTAGENT_DEBUG`** | `false` | Enables verbose console/LiteLLM debug logging |
+| **`PENTESTAGENT_DEBUG_LOG`** | `None` | Explicit path for the beta redacted JSONL session trace (overridden by `--debug-log`) |
 | **`INPUT_COST_PER_MILLION`** / **`OUTPUT_COST_PER_MILLION`** / **`COST_PER_MILLION`** / **`DAILY_TOKEN_LIMIT`** | — | Soft diagnostics displayed in `/token` panel |
 | **`AD_GUARDIAN_ROOT`** | — | Root path to `ad-guardian` checkout for `blackwall-ad-guardian-mcp` |
 

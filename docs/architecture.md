@@ -11,8 +11,8 @@ Blackwall layers fail-closed runtime isolation, scope enforcement, PAYG budget c
 | Mode | Entry Point | Core Class | Behavior |
 | :--- | :--- | :--- | :--- |
 | **Assist** | TUI `/assist <task>` | `PentestAgentAgent` | Single-turn instruction with tool execution |
-| **Agent** | `pentestagent run` / TUI `/agent <task>` | `BaseAgent` (`pa_agent`) | Autonomous loop up to `--max-loops` (default `30`) |
-| **Crew** | TUI `/crew <task>` / `thp3_*` playbooks | `CrewOrchestrator` + `WorkerPool` | Multi-agent orchestration using `ShadowGraph` context |
+| **Agent** | `pentestagent run` / TUI `/agent <task>` | `BaseAgent` (`pa_agent`) | Autonomous loop counting 1 iteration per real LLM turn up to `--max-loops` (default `30`) |
+| **Crew** | `pentestagent run --mode crew` / TUI `/crew <task>` / `thp3_*` playbooks | `CrewOrchestrator` + `WorkerPool` | Multi-agent orchestration with full `scope` prompt injection, `ContextVar`-isolated worker plans, live worker telemetry, `FactStore`-grounded synthesis, and `ShadowGraph` context |
 | **Interact** | TUI `/interact <task>` | `PentestAgentAgent` | Guided interactive session with streaming output |
 | **MCP Server** | `pentestagent mcp_server` | `MCPRouter` + `mcp_tool_registry` | Exposes PentestAgent tools over `stdio` (default) or loopback `sse` |
 
@@ -20,7 +20,7 @@ Blackwall layers fail-closed runtime isolation, scope enforcement, PAYG budget c
 
 ## Multi-Agent & Subagent Flow
 
-In Crew mode, `WorkerPool` reuses the parent `runtime` and propagates the active `scope`. Hierarchical child agents spawned via `spawn_mcp_agent` run as STDIO MCP subprocesses with clamped budget limits and a shared SQLite `FactStore`.
+In Crew mode, `WorkerPool` reuses the parent `runtime`, propagates the active `scope`, isolates each worker's `TaskPlan` via `ACTIVE_TASK_PLAN` (`ContextVar` in `pentestagent/tools/finish/__init__.py`) so parallel workers never clobber each other's plan steps, and emits redacted `thinking` and per-invocation `tool` telemetry (command, exit code, result, iteration) to both the live console/TUI and the report's Technical Command Appendix. Crew `finish` synthesis reads `render_facts_summary_for_prompt()` from `FactStore` so verified findings are never omitted or contradicted. Hierarchical child agents spawned via `spawn_mcp_agent` run as STDIO MCP subprocesses with clamped budget limits and a shared SQLite `FactStore`.
 
 ```mermaid
 flowchart TD
@@ -47,7 +47,8 @@ flowchart TD
 | :--- | :--- | :--- |
 | **Container Runtime** | `pentestagent/runtime/docker_runtime.py` | Default runtime; `cap_drop=["ALL"]`, `cap_add=[]` (adds `NET_ADMIN` only when `vpn_config` is set), `security_opt=["no-new-privileges:true"]`, `pids_limit=256`, `copy_to_container()` uses `PurePosixPath` + `_exec_argv(["mkdir", "-p", "--", dir_path])` |
 | **Compose Profiles** | `docker-compose.yml` | `pentestagent-kali` and `pentestagent-kali-arm64` drop `privileged: true` and `SYS_ADMIN`; apply `cap_drop: [ALL]`, `cap_add: [NET_RAW, NET_ADMIN]`, `security_opt: ["no-new-privileges:true"]` |
-| **Local Opt-In Runtime** | `pentestagent/runtime/runtime.py` | `_check_unsafe_local()` blocks `execute_command()`, `browser_action()`, and `proxy_action()` unless `allow_unsafe_local=True` or `PENTESTAGENT_UNSAFE_LOCAL=1`; shell-free `asyncio.create_subprocess_exec` + `_parse_safe_argv` |
+| **Local Opt-In Runtime** | `pentestagent/runtime/runtime.py` | `_check_unsafe_local()` blocks `execute_command()`, `browser_action()`, and `proxy_action()` unless `allow_unsafe_local=True` or `PENTESTAGENT_UNSAFE_LOCAL=1`; `_check_protected_local_paths()` blocks access to `.env`/`.env.*` (except templates), `workspaces/.active`, `workspaces/*/meta.yaml`, and active budget ledgers; `redact_secrets_in_text()` sanitizes stdout/stderr; shell-free `asyncio.create_subprocess_exec` + `_parse_safe_argv` |
+| **Beta Debug Trace** | `pentestagent/interface/debug_log.py` | `DebugSessionLogger` (`--debug` / `--debug-log` / `PENTESTAGENT_DEBUG_LOG`) records structured JSONL events, project `DEBUG+` logs, global `WARNING+` logs, and exception tracebacks with recursive `redact_secrets_in_text()` sanitization |
 | **Scope Gate** | `pentestagent/workspaces/validation.py` | `enforce_scope()` fails closed on empty/malformed scopes or out-of-scope targets; inspects structured target keys (`gather_candidate_targets`) and free-text commands (`gather_command_targets`) |
 | **MCP HTTP/SSE Auth** | `pentestagent/mcp/server/mcp_transport_streamable_http.py` | `validate_http_bind_host()` allows only `127.0.0.1`; `resolve_mcp_auth_token()` requires `PENTESTAGENT_MCP_TOKEN >= 32` chars (`hmac.compare_digest`); loopback `Origin` returns `403` on mismatch; unissued sessions rejected |
 | **Local Tool Server** | `pentestagent/runtime/tool_server.py` | Defaults bind host to `127.0.0.1` |
@@ -85,10 +86,12 @@ Blackwall adds a zero-dependency persistence layer in `pentestagent/store/sqlite
 
 ### Deterministic Report Separation
 
-`pentestagent/store/report.py` enforces two render-time invariants for both CLI `--report` and TUI `/report`:
+`pentestagent/store/report.py` and `pentestagent/interface/cli.py` enforce deterministic formatting and render-time invariants for both CLI `--report` and TUI `/report`:
 
-- **`## Verified Findings`:** Includes only rows where `verified=True` **and** at least one of `evidence_cmd` or `evidence_output` is non-empty.
+- **Executive-first ordering & heading normalization:** `## Executive Summary` and `## Engagement Details` lead the report (with Markdown headings inside summaries demoted to `###`/`####` outside code fences), followed by structured facts and a collapsible `## Technical Command Appendix` (`<details>`, 8,000-char per-command cap, internal workflow tools filtered out, `[agent-N]` prefixes in Crew mode).
+- **`## Verified Findings`:** Includes only rows where `verified=True` **and** at least one of `evidence_cmd` or `evidence_output` is non-empty, opens with a severity breakdown summary line (`Critical · High · Medium · Low · Info`), keeps actionable findings expanded, and groups `[INFO]` items inside a collapsible `<details><summary>Informational Findings (N)</summary>` block.
 - **`## Unverified Findings / Hypotheses`:** Holds all remaining findings; rows flagged `verified=True` without evidence are explicitly demoted.
+- **`## Discovered Hosts & Services`:** Hosts are naturally sorted by IPv4/IPv6 address ahead of plain hostnames, and `in_scope` tags are normalized to `in-scope`.
 
 ---
 
@@ -99,8 +102,8 @@ These items are documented directly from static inspection of the current codeba
 - **`Dockerfile` vs CI Python version:** `Dockerfile` builds from `python:3.14-slim`, whereas `pyproject.toml` classifiers and `.github/workflows/tests.yml` validate Python `3.10–3.12`.
 - **Deferred `pickle.load()` in RAG:** `pentestagent/knowledge/rag.py` still calls `pickle.load()` inside `load_index()` when loading workspace indexes (pre-existing upstream `HIGH-4`, intentionally deferred to a dedicated branch).
 - **Unimplemented `MCPManager.set_enabled`:** `pentestagent mcp enable` and `pentestagent mcp disable` in `pentestagent/interface/main.py` call `manager.set_enabled(...)`, which does not exist on `MCPManager` (pre-existing upstream bug).
-- **Package version vs release tag:** `pyproject.toml` retains upstream metadata (`name = "pentestagent"`, `version = "0.2.0"`), while Blackwall releases are tagged `v0.1.1-blackwall-hardened`.
-- **Pending live validation:** Docker daemon execution, real LLM provider sessions, interactive TUI flows, and live `ad-guardian` engine runs are pending manual verification — see [Live Validation Checklist](testing-and-verification.md#live-validation-checklist).
+- **Package version vs release tag:** `pyproject.toml` retains upstream metadata (`name = "pentestagent"`, `version = "0.2.0"`), while Blackwall releases are tagged `v0.1.2-blackwall-hardened` (plus unreleased fixes).
+- **Remaining live validation:** Docker daemon execution, live `ad-guardian` engine runs, interactive TUI `rewind`/`fork`, and authenticated MCP HTTP/SSE clients are pending manual verification — see [Live Validation Checklist](testing-and-verification.md#live-validation-checklist).
 
 <details>
 <summary>Full Module Layout (pentestagent/ & mcp_servers/)</summary>
@@ -120,7 +123,8 @@ pentestagent/
 │   └── settings.py          # Settings singleton (get_settings())
 ├── interface/
 │   ├── main.py              # argparse CLI entry point
-│   ├── cli.py               # Headless runner and Markdown report writer
+│   ├── cli.py               # Headless runner and executive-first Markdown report writer
+│   ├── debug_log.py         # Beta redacted JSONL session trace (--debug / --debug-log)
 │   ├── initializer.py       # Shared component bootstrap (TUI + MCP server)
 │   ├── tui.py               # Textual UI with rewind/fork and /report
 │   ├── notifier.py          # Event bus

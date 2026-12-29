@@ -2,7 +2,7 @@
 
 [← Back to README](../README.md) · [Architecture](architecture.md) · [CLI & Configuration](cli-and-configuration.md) · [PAYG Budget](payg-budget.md)
 
-Blackwall's hardening milestones (`v0.1.0` and `v0.1.1-blackwall-hardened`) were built using offline RED/GREEN TDD cycles. According to [CHANGELOG.md](../CHANGELOG.md), the latest offline release suite reports **1,049 tests passing**.
+Blackwall's hardening milestones (`v0.1.0` through `v0.1.2-blackwall-hardened` and unreleased live-lab fixes) were built using offline RED/GREEN TDD cycles. The full offline suite reports **1,092 tests passing**.
 
 ---
 
@@ -36,7 +36,8 @@ pyright \
   pentestagent/mcp/server/mcp_transport_streamable_http.py \
   pentestagent/tools/notes/__init__.py \
   pentestagent/workspaces/validation.py \
-  pentestagent/runtime/tool_server.py
+  pentestagent/runtime/tool_server.py \
+  pentestagent/interface/debug_log.py
 ```
 
 ---
@@ -53,8 +54,9 @@ pyright \
 | **`tests/security/test_prompt_injection.py`** | Prompt injection boundaries |
 | **`tests/security/test_runtime_hardening.py`** | `DockerRuntime` caps, Compose hardening, and `LocalRuntime` opt-in gates |
 | **`tests/security/test_scope_bypass.py`** | Fail-closed scope validation for structured args and free-text commands |
-| **`tests/security/test_worker_pool_isolation.py`** | Crew `WorkerPool` runtime reuse and scope propagation |
-| **`tests/unit/`** | 11 subpackages (`agents`, `config`, `interface`, `knowledge`, `llm`, `mcp`, `playbooks`, `runtime`, `store`, `tools`, `workspaces`) + `test_ci_workflow_contract.py` |
+| **`tests/security/test_local_secret_and_control_protection.py`** | Global `redact_secrets_in_text()` and `_check_protected_local_paths()` guards |
+| **`tests/security/test_worker_pool_isolation.py`** | Crew `WorkerPool` runtime reuse, scope propagation, `ContextVar` `TaskPlan` isolation, and per-call redacted telemetry |
+| **`tests/unit/`** | 11 subpackages (`agents`, `config`, `interface`, `knowledge`, `llm`, `mcp`, `playbooks`, `runtime`, `store`, `tools`, `workspaces`) + `test_ci_workflow_contract.py` (including `test_cli_loop_and_summary.py`, `test_cli_report_format.py`, `test_crew_wiring.py`, `test_debug_log.py`, `test_batch_facts_and_finish.py`, `test_targets_file_and_cli_scope.py`, and `test_facts_report.py`) |
 | **`tests/integration/test_agent_loop.py`** | End-to-end mocked agent loop |
 | **`tests/test_mcp_scaffold.py`** | MCP server scaffolding checks |
 
@@ -80,7 +82,8 @@ pyright \
 Complete these manual checks in an authorized lab before using Blackwall for live engagements:
 
 - [ ] **Docker daemon & images:** Build `Dockerfile` (`base`) and `Dockerfile.kali` (`--profile kali`), then run `DockerRuntime` live to confirm `cap_drop=["ALL"]`, `no-new-privileges:true`, `pids_limit=256`, and `copy_to_container()` work on the target Docker engine.
-- [ ] **Live LLM & relay billing:** Run a small capped session (e.g., `--max-cost-usd 0.25 --max-steps 15`) against a real provider or OpenAI-compatible relay (such as NanoGPT) and verify streaming `usage` chunks, `BudgetCircuitBreaker` cutoff, and `budget_circuit_breaker_stop` note output.
+- [x] **Live LLM & relay billing:** Validated against NanoGPT (`openai/z-ai/glm-5.3-flash-cybersecurity`) with capped `--max-cost-usd` / `--max-steps`, confirming live token accounting, `BudgetCircuitBreaker` cutoffs, and `budget_circuit_breaker_stop` notes (re-verify streaming chunks after any provider change).
+- [x] **Live multi-host agent & Crew runs (NHA lab):** Executed single-agent and 3-worker Crew runs across `192.168.128.133–137` (`ninja.hack` / `academy.ninja.lan`), populating SQLite `FactStore` with 41 verified findings and validating scope enforcement. Re-run `pentestagent run --mode crew --debug` to confirm the new `ACTIVE_TASK_PLAN` isolation and worker telemetry live.
 - [ ] **Live `ad-guardian` engine smoke test:** Execute `blackwall-ad-guardian-mcp` against the real `ad-guardian-engine.exe` binary with a fixture JSON (e.g., `02_typical_smb.json`) and/or a lab Domain Controller, confirming `manifest.sha256` verification and `FactStore` promotion via `adg_attach_poc`.
-- [ ] **Interactive TUI session:** Launch `pentestagent -t <lab-target>`, exercise `/assist`, `/agent`, `/crew`, `/report`, `rewind`, and `>> fork`, and confirm Markdown report separation.
+- [ ] **Interactive TUI session:** Launch `pentestagent -t <lab-target>`, exercise `/assist`, `/agent`, `/crew`, `/report`, `rewind`, and `>> fork`, and confirm Markdown report separation (launch, `/crew`, and `/report` already exercised; `rewind`/`fork` still pending).
 - [ ] **Authenticated MCP HTTP/SSE server:** Start `pentestagent mcp_server --type sse --host 127.0.0.1 --port 8080 --docker` with a `>=32`-char `PENTESTAGENT_MCP_TOKEN` and verify Bearer auth, `Origin` enforcement (`403`), and session handling against a real MCP client.
