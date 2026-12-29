@@ -111,3 +111,21 @@ def test_report_demotes_summary_headings_outside_code_fences():
     assert "#### Host Profiles" in report
     assert "##### Details" in report
     assert "# comment inside code block stays untouched" in report
+
+
+def test_report_strips_duplicate_h3_executive_summary():
+    summary = "### Executive Summary\n\nFive hosts assessed across two domains."
+    report = _render_cli_report(
+        target="192.168.128.133",
+        task_msg="Check summary dedup",
+        start_time=time.time() - 5,
+        tool_log=[],
+        findings=[summary],
+        stopped_reason=None,
+        total_tokens=10,
+        budget_breaker=None,
+    )
+
+    assert report.count("Executive Summary") == 1
+    assert "### Executive Summary" not in report
+    assert "Five hosts assessed across two domains." in report

@@ -122,3 +122,61 @@ class TestLocalRuntimeProtectedPathsAndRedaction:
         assert "OPENAI_API_KEY=[REDACTED]" in result.stdout
         assert "sk-proj-9876543210fedcba" not in result.stderr
         assert "[REDACTED]" in result.stderr
+
+
+class TestLocalRuntimeDisallowedCommands:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "sudo nmap -Pn -sU -p 53 192.168.128.133",
+            "sudo -n true",
+            "su root",
+            "pkexec id",
+            "apt-get install -y libxml-writer-perl",
+            "sudo apt-get install -y libxml-writer-perl",
+            "env PERL_MM_USE_DEFAULT=1 cpan -T XML::Writer",
+            "timeout 10 sudo nmap -sU -p 53 192.168.128.133",
+            "pip install requests",
+            "python3 -m pip install requests",
+        ],
+    )
+    async def test_blocks_privilege_escalation_and_package_installers(
+        self, cmd: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        exec_spy = AsyncMock(
+            side_effect=AssertionError("subprocess must not run for blocked binaries")
+        )
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_spy)
+
+        runtime = LocalRuntime(allow_unsafe_local=True)
+        result = await runtime.execute_command(cmd)
+
+        assert result.exit_code == -1
+        assert result.success is False
+        assert "Command rejected:" in result.stderr
+        assert exec_spy.call_count == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "env PERL5LIB=/tmp/perl5 nikto -h http://127.0.0.1",
+            "timeout 15 openssl s_client -connect 127.0.0.1:636 -brief",
+            'python3 -c "print(123)"',
+        ],
+    )
+    async def test_allows_wrapped_non_mutating_commands(
+        self, cmd: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        fake_proc = MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate = AsyncMock(return_value=(b"ok\n", b""))
+        exec_spy = AsyncMock(return_value=fake_proc)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_spy)
+
+        runtime = LocalRuntime(allow_unsafe_local=True)
+        result = await runtime.execute_command(cmd)
+
+        assert result.exit_code == 0
+        assert exec_spy.call_count == 1

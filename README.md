@@ -8,7 +8,7 @@
 [![License](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE.txt)
 [![Release](https://img.shields.io/badge/Release-v0.1.2--blackwall--hardened-orange.svg?style=flat-square)](https://github.com/Josue-Quiroa/blackwall/releases/tag/v0.1.2-blackwall-hardened)
 [![Status](https://img.shields.io/badge/Status-Beta%20%28Lab--Tested%29-yellow.svg?style=flat-square)](docs/testing-and-verification.md#live-validation-checklist)
-[![Tests](https://img.shields.io/badge/Tests-1%2C092%20Offline%20Passing-brightgreen.svg?style=flat-square)](docs/testing-and-verification.md)
+[![Tests](https://img.shields.io/badge/Tests-1%2C106%20Offline%20Passing-brightgreen.svg?style=flat-square)](docs/testing-and-verification.md)
 [![MCP](https://img.shields.io/badge/MCP-Compatible-purple.svg?style=flat-square)](docs/ad-guardian-mcp.md)
 
 [Why Blackwall](#why-blackwall) · [Architecture](#architecture) · [Quick Start](#requirements--quick-start) · [Status](#capability--verification-status) · [Known Limitations](#known-limitations) · [Documentation](#documentation)
@@ -16,7 +16,7 @@
 </div>
 
 > [!WARNING]
-> **Beta — partial live lab validation.** Security controls, budget accounting, SQLite persistence, and the `ad-guardian` MCP integration are verified by **1,092 offline unit and security tests** plus live NanoGPT + VMware NHA Active Directory lab runs using `--unsafe-local`. Live Docker daemon, live `ad-guardian` engine, and authenticated MCP HTTP/SSE smoke tests remain pending — see the [Live Validation Checklist](docs/testing-and-verification.md#live-validation-checklist).
+> **Beta — partial live lab validation.** Security controls, budget accounting, SQLite persistence, and the `ad-guardian` MCP integration are verified by **1,106 offline unit and security tests** plus live NanoGPT + VMware NHA Active Directory lab runs using `--unsafe-local`. Live Docker daemon, live `ad-guardian` engine, and authenticated MCP HTTP/SSE smoke tests remain pending — see the [Live Validation Checklist](docs/testing-and-verification.md#live-validation-checklist).
 
 ---
 

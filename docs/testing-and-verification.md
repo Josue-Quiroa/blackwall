@@ -2,7 +2,7 @@
 
 [← Back to README](../README.md) · [Architecture](architecture.md) · [CLI & Configuration](cli-and-configuration.md) · [PAYG Budget](payg-budget.md)
 
-Blackwall's hardening milestones (`v0.1.0` through `v0.1.2-blackwall-hardened` and unreleased live-lab fixes) were built using offline RED/GREEN TDD cycles. The full offline suite reports **1,092 tests passing**.
+Blackwall's hardening milestones (`v0.1.0` through `v0.1.2-blackwall-hardened` and unreleased live-lab fixes) were built using offline RED/GREEN TDD cycles. The full offline suite reports **1,106 tests passing**.
 
 ---
 

@@ -6,7 +6,12 @@ All notable changes to **Blackwall** (hardened fork of [`GH05TCREW/pentestagent`
 
 Live-run fixes discovered during the first `v0.1.2` multi-host NHA lab run (`192.168.128.133–137`).
 
+### Security
+- **`LocalRuntime` privilege-escalation & package-installer guard:** Added `_check_disallowed_local_commands()` in `pentestagent/runtime/runtime.py` (unwrapping `env`, `timeout`, `nice`, `nohup`, `command`, `time`) to block `sudo`/`su`/`pkexec`/`doas` and host package managers (`apt`/`apt-get`/`dpkg`/`cpan`/`cpanm`/`pip`/`npm`/etc., plus `python -m pip`) before spawning subprocesses; added `start_new_session=True` on POSIX to detach controlling TTYs and prevent interactive hangs.
+
 ### Fixed
+- **Duplicate `### Executive Summary` heading in reports:** Broadened leading Executive Summary stripping regex in `pentestagent/interface/cli.py` to `^#{1,4}\s+Executive\s+Summary\s*\n+`.
+- **Host registration guidance for Crew/Agent prompts:** Updated `pa_crew.jinja` and `pa_agent.jinja` so workers always persist assigned hosts via `record_fact(entity="host", ...)` and avoid `sudo`/package installers.
 - **Concurrent Crew worker plan collision (`ACTIVE_TASK_PLAN`):** Isolated each worker's `TaskPlan` via `contextvars.ContextVar` in `pentestagent/tools/finish/__init__.py` and `BaseAgent._run_loop()`, while reading `agent._task_plan` in `WorkerPool._run_worker()`, preventing parallel workers sharing one hardened `runtime` from clobbering each other's plan steps and looping to `Max iterations reached`.
 - **Crew `Executive Summary` grounded in `FactStore`:** Updated `finish_fn` (`pentestagent/agents/crew/tools.py`) to inject `render_facts_summary_for_prompt()` into the synthesis prompt so summaries reconcile with all verified SQLite findings instead of omitting or contradicting them.
 - **TUI `/crew` budget breaker & scope propagation:** Updated `PentestAgentTUI._run_crew_mode()` (`pentestagent/interface/tui.py`) to reuse the active agent's `budget_breaker` (or construct one from CLI flags) instead of silently falling back to `.env`, and to pass `self.target` and the active workspace/agent scope instead of treating the full `/crew` prompt text as `target`/`scope`.
