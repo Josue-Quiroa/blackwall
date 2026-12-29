@@ -7,9 +7,14 @@ All notable changes to **Blackwall** (hardened fork of [`GH05TCREW/pentestagent`
 Live-run fixes discovered during the first `v0.1.2` multi-host NHA lab run (`192.168.128.133–137`).
 
 ### Fixed
+- **TUI `/crew` budget breaker & scope propagation:** Updated `PentestAgentTUI._run_crew_mode()` (`pentestagent/interface/tui.py`) to reuse the active agent's `budget_breaker` (or construct one from CLI flags) instead of silently falling back to `.env`, and to pass `self.target` and the active workspace/agent scope instead of treating the full `/crew` prompt text as `target`/`scope`.
 - **Accurate CLI loop counting (`agent` & `crew`):** Tagged pre-tool thinking messages with `has_tool_calls=True` in `BaseAgent._run_loop()`, exposed `max_iterations` and `{"phase": "iteration"}` / `max_iterations_reached` events on `CrewOrchestrator`, passed `max_iterations=effective_max_loops` to both runners, and updated `pentestagent/interface/cli.py` to count one loop per real LLM turn (and accumulate Crew `phase == "tokens"` usage).
 - **Executive Summary on interrupted runs:** Fixed `print_summary()` and `generate_summary()` in `cli.py` to trigger summary synthesis whenever `has_final_summary` is false (skipping LLM calls on budget cutoffs), include structured facts and recent redacted command output, write the synthesized summary to `findings` so it renders under `## Executive Summary`, and emit a deterministic early-stop note when budget cutoffs occur after executing commands.
 - **Duplicate `--unsafe-local` runtime warning:** Marked `runtime._unsafe_local_warned = True` after the CLI startup warning so `LocalRuntime.execute_command()` does not emit a third duplicate warning on the first command.
+
+### Added
+- **Headless Crew mode flag:** Added `--mode {agent,crew}` to `pentestagent run` so custom multi-host tasks can invoke `CrewOrchestrator` directly without requiring a playbook or the TUI.
+- **Full scope injection for `CrewOrchestrator`:** Rendered `## In-Scope Targets` in `pa_crew.jinja` and added the full `Scope:` list to the orchestrator's initial task message.
 
 ### Changed
 - **Report command appendix truncation:** Raised per-command output truncation in `<details>` blocks from `2,000` to `8,000` characters.
