@@ -41,7 +41,9 @@ Defined under `[project.scripts]` in `pyproject.toml`:
 | Flag / Arg | Default | Description |
 | :--- | :--- | :--- |
 | `task` (positional) | `[]` | Task prompt (required unless `--playbook` is passed) |
-| `-r`, `--report` | `None` | Generate Markdown report; omit value for `auto` (`loot/reports/<target>_<timestamp>.md`) |
+| `--targets-file` | `None` | Path to UTF-8 file of in-scope IPs/CIDRs/hostnames (one per line; `#` comments ignored) |
+| `--scope` | `None` | Additional in-scope targets/CIDRs (repeat flag or comma-separated) |
+| `-r`, `--report` | `None` | Generate executive-first Markdown report; omit value for `auto` (`loot/reports/<target>_<timestamp>.md`) |
 | `--max-loops` | `30` | Maximum agent iterations (`AGENT_MAX_ITERATIONS`; overridden by playbook `max_loops` if set) |
 | `--no-mcp` | `False` | Skip connecting external servers configured in `mcp_servers.json` |
 
@@ -85,7 +87,7 @@ Defined under `[project.scripts]` in `pyproject.toml`:
 | **`mcp disconnect`** | `[name\|all]` | Stops daemon via PID file or disconnects in-process |
 | **`mcp enable` / `disable`** | `<name>` | Known upstream bug: calls missing `MCPManager.set_enabled(...)` |
 | **`workspace`** | `[<name>\|list\|info\|note\|clear\|export\|import]` | Creates/activates, inspects, notes, clears, exports, or imports workspaces |
-| **`target`** | `[values...]` | Lists or adds IP/CIDR/hostname scope targets for the active workspace |
+| **`target`** | `[-f/--file <path>] [values...]` | Lists or adds IP/CIDR/hostname scope targets for the active workspace |
 
 ---
 
