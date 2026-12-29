@@ -2,6 +2,22 @@
 
 All notable changes to **Blackwall** (hardened fork of [`GH05TCREW/pentestagent`](https://github.com/GH05TCREW/pentestagent)) are documented in this file.
 
+## [v0.1.2-blackwall-hardened] - 2026-12-29
+
+Live-lab hardening and UX release addressing findings from the first live NanoGPT + VMware runs against Active Directory target `DC-AC` (`192.168.128.134`).
+
+### Security
+- **Global text secret redaction (`MEDIUM-12`):** Added `redact_secrets_in_text()` in `pentestagent/store/sqlite_store.py` (exported via `pentestagent.store`) and applied it to `LocalRuntime.execute_command()` stdout/stderr and CLI `tool_log`/report rendering.
+- **Protected control-file guard in `LocalRuntime`:** Blocked local commands referencing `.env`/`.env.*` (except `.env.example`/`.env.sample`), `workspaces/.active`, `workspaces/*/meta.yaml`, and the active `PENTESTAGENT_BUDGET_LEDGER` file before spawning subprocesses.
+
+### Added
+- **Multi-target CLI scope flags:** Added `load_targets_file()` (`pentestagent/workspaces/validation.py`), `--targets-file` and `--scope` on `pentestagent run`, and `-f/--file` on `pentestagent target`. Propagated explicit scope to `PentestAgentAgent` and `CrewOrchestrator`.
+- **Batch `record_fact` & multi-step `finish`:** Added `services=[...]` attachment on `entity="host"` and `entity="batch"` (`records=[...]`, max 50) in `record_fact`, plus `step_ids` and `complete_all` support in `finish`.
+
+### Changed
+- **Executive-first Markdown reports:** Reordered `pentestagent/interface/cli.py` reports to render `## Verified Findings`, `## Unverified Findings / Hypotheses`, `## Discovered Hosts & Services`, and `## Discovered Credentials (Redacted)` immediately after `## Engagement Details`, moving real execution commands into a collapsible `## Technical Command Appendix` (excluding `record_fact`, `query_facts`, `notes`, `finish`).
+- **Cleaner CLI output:** Suppressed LiteLLM `Provider List:` stdout spam when `PENTESTAGENT_DEBUG` is disabled, deduplicated `--unsafe-local` startup warnings, displayed `Scope`/`Max cost`/`Max steps` in the `Starting` panel, and reported accurate `FactStore` verified/unverified counts in the summary panel.
+
 ## [v0.1.1-blackwall-hardened] - 2026-12-26
 
 Post-audit hardening release closing **1 CRITICAL + 8 HIGH** real findings from the `v0.1.0-blackwall-hardened` read-only swarm audit (5 strict RED/GREEN TDD cycles, 1,049 tests passing offline).

@@ -1,0 +1,124 @@
+"""Security tests for text secret redaction and protected LocalRuntime control paths."""
+
+from __future__ import annotations
+
+import asyncio
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from pentestagent.runtime.runtime import LocalRuntime
+from pentestagent.store import redact_secrets_in_text
+
+
+class TestRedactSecretsInText:
+    def test_redacts_env_keys_tokens_jwt_pem_and_ntlm(self):
+        pem = (
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            "MIIEowIBAAKCAQEAtokenbody\n"
+            "-----END RSA PRIVATE KEY-----"
+        )
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123_456-789"
+        ntlm = "aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0"
+        sample = (
+            "OPENAI_API_KEY=sk-nano-1477c5d4-dc16-495d-9f19-1ceabe053268\n"
+            "ANTHROPIC_API_KEY=sk-ant-api03-secretvalue123456\n"
+            "token=sk-proj-abcdef1234567890\n"
+            f"jwt={jwt}\n"
+            f"hash={ntlm}\n"
+            f"{pem}\n"
+        )
+        out = redact_secrets_in_text(sample)
+
+        assert "sk-nano-1477c5d4" not in out
+        assert "sk-ant-api03-secretvalue123456" not in out
+        assert "sk-proj-abcdef1234567890" not in out
+        assert jwt not in out
+        assert ntlm not in out
+        assert "MIIEowIBAAKCAQEAtokenbody" not in out
+        assert "OPENAI_API_KEY=[REDACTED]" in out
+        assert "ANTHROPIC_API_KEY=[REDACTED]" in out
+        assert "[REDACTED:jwt]" in out
+        assert "[REDACTED:ntlm]" in out
+        assert "[REDACTED:private_key]" in out
+
+    def test_preserves_normal_nmap_and_http_output(self):
+        nmap = (
+            "Nmap scan report for dc-ac.academy.ninja.lan (192.168.128.134)\n"
+            "88/tcp open kerberos-sec Microsoft Windows Kerberos\n"
+            "389/tcp open ldap Active Directory LDAP\n"
+            "HTTP/1.1 200 OK\n"
+        )
+        assert redact_secrets_in_text(nmap) == nmap
+
+
+class TestLocalRuntimeProtectedPathsAndRedaction:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "cat .env",
+            "cat ./.env",
+            "head -n 20 .env.local",
+            "cat workspaces/.active",
+            "cat workspaces/nha-lab/meta.yaml",
+            'python3 -c "open(\'workspaces/nha-lab/meta.yaml\').read()"',
+        ],
+    )
+    async def test_blocks_protected_secret_and_control_files(
+        self, cmd: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        exec_spy = AsyncMock(
+            side_effect=AssertionError("subprocess must not run for protected files")
+        )
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_spy)
+
+        runtime = LocalRuntime(allow_unsafe_local=True)
+        result = await runtime.execute_command(cmd)
+
+        assert result.exit_code == -1
+        assert result.success is False
+        assert "protected Blackwall control" in result.stderr
+        assert exec_spy.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_blocks_active_budget_ledger_path(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("PENTESTAGENT_BUDGET_LEDGER", "/tmp/session_budget.json")
+        exec_spy = AsyncMock(
+            side_effect=AssertionError("subprocess must not read active ledger")
+        )
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_spy)
+
+        runtime = LocalRuntime(allow_unsafe_local=True)
+        result = await runtime.execute_command("cat /tmp/session_budget.json")
+
+        assert result.exit_code == -1
+        assert result.success is False
+        assert exec_spy.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_allows_env_example_and_normal_commands_and_redacts_output(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        fake_proc = MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate = AsyncMock(
+            return_value=(
+                b"OPENAI_API_KEY=sk-nano-1234567890abcdef\n",
+                b"warn: sk-proj-9876543210fedcba\n",
+            )
+        )
+        exec_spy = AsyncMock(return_value=fake_proc)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_spy)
+
+        runtime = LocalRuntime(allow_unsafe_local=True)
+        result = await runtime.execute_command("cat .env.example")
+
+        assert result.exit_code == 0
+        assert exec_spy.call_count == 1
+        assert "sk-nano-1234567890abcdef" not in result.stdout
+        assert "OPENAI_API_KEY=[REDACTED]" in result.stdout
+        assert "sk-proj-9876543210fedcba" not in result.stderr
+        assert "[REDACTED]" in result.stderr
