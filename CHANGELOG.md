@@ -2,6 +2,19 @@
 
 All notable changes to **Blackwall** (hardened fork of [`GH05TCREW/pentestagent`](https://github.com/GH05TCREW/pentestagent)) are documented in this file.
 
+## [Unreleased]
+
+Live-run fixes discovered during the first `v0.1.2` multi-host NHA lab run (`192.168.128.133–137`).
+
+### Fixed
+- **Accurate CLI loop counting (`agent` & `crew`):** Tagged pre-tool thinking messages with `has_tool_calls=True` in `BaseAgent._run_loop()`, exposed `max_iterations` and `{"phase": "iteration"}` / `max_iterations_reached` events on `CrewOrchestrator`, passed `max_iterations=effective_max_loops` to both runners, and updated `pentestagent/interface/cli.py` to count one loop per real LLM turn (and accumulate Crew `phase == "tokens"` usage).
+- **Executive Summary on interrupted runs:** Fixed `print_summary()` and `generate_summary()` in `cli.py` to trigger summary synthesis whenever `has_final_summary` is false (skipping LLM calls on budget cutoffs), include structured facts and recent redacted command output, write the synthesized summary to `findings` so it renders under `## Executive Summary`, and emit a deterministic early-stop note when budget cutoffs occur after executing commands.
+- **Duplicate `--unsafe-local` runtime warning:** Marked `runtime._unsafe_local_warned = True` after the CLI startup warning so `LocalRuntime.execute_command()` does not emit a third duplicate warning on the first command.
+
+### Changed
+- **Report command appendix truncation:** Raised per-command output truncation in `<details>` blocks from `2,000` to `8,000` characters.
+- **Incremental fact recording prompt:** Updated `pentestagent/agents/prompts/pa_agent.jinja` to instruct agents to persist hosts/services via `record_fact` right after discovery/enumeration phases and record verified findings as soon as confirmed.
+
 ## [v0.1.2-blackwall-hardened] - 2026-12-29
 
 Live-lab hardening and UX release addressing findings from the first live NanoGPT + VMware runs against Active Directory target `DC-AC` (`192.168.128.134`).
