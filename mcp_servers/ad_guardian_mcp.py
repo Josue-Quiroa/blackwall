@@ -291,14 +291,40 @@ def _truncate_text(text: str, max_chars: int = MAX_EVIDENCE_FIELD_CHARS) -> str:
     return f"{text[:max_chars]}... (truncated, {len(text)} chars)"
 
 
-def _sanitize_evidence(obj: Any) -> Any:
-    """Bound oversized evidence strings inside affected_objects."""
+def _sanitize_evidence(
+    obj: Any,
+    *,
+    _depth: int = 0,
+    _max_depth: int = 32,
+    _seen: set[int] | None = None,
+) -> Any:
+    """Bound oversized, deeply nested, or cyclic evidence inside affected_objects."""
+    if _depth > _max_depth:
+        return "[max depth exceeded]"
     if isinstance(obj, str):
         return _truncate_text(obj)
-    if isinstance(obj, list):
-        return [_sanitize_evidence(v) for v in obj]
-    if isinstance(obj, dict):
-        return {str(k): _sanitize_evidence(v) for k, v in obj.items()}
+    if isinstance(obj, (list, dict)):
+        seen = set() if _seen is None else _seen
+        obj_id = id(obj)
+        if obj_id in seen:
+            return "[circular reference]"
+        seen.add(obj_id)
+        try:
+            if isinstance(obj, list):
+                return [
+                    _sanitize_evidence(
+                        v, _depth=_depth + 1, _max_depth=_max_depth, _seen=seen
+                    )
+                    for v in obj
+                ]
+            return {
+                _truncate_text(str(k)): _sanitize_evidence(
+                    v, _depth=_depth + 1, _max_depth=_max_depth, _seen=seen
+                )
+                for k, v in obj.items()
+            }
+        finally:
+            seen.discard(obj_id)
     return obj
 
 
