@@ -235,6 +235,84 @@ class TestTerminalToolHardening:
         assert call.args[0] == "nmap -sV 10.0.0.1"
         assert call.kwargs["cwd"] == "/tmp && id"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_env", ["", "abc", "0", "-5", "99999"])
+    async def test_default_timeout_is_120_and_invalid_env_falls_back(
+        self, monkeypatch, bad_env
+    ):
+        if bad_env:
+            monkeypatch.setenv("PENTESTAGENT_COMMAND_TIMEOUT", bad_env)
+        else:
+            monkeypatch.delenv("PENTESTAGENT_COMMAND_TIMEOUT", raising=False)
+
+        fake_runtime = MagicMock()
+        fake_runtime.execute_command = AsyncMock(
+            return_value=CommandResult(exit_code=0, stdout="ok", stderr="")
+        )
+
+        await terminal({"command": "echo hi"}, fake_runtime)
+        assert fake_runtime.execute_command.call_args.kwargs["timeout"] == 120
+
+    @pytest.mark.asyncio
+    async def test_env_timeout_override_and_explicit_arg_precedence(self, monkeypatch):
+        monkeypatch.setenv("PENTESTAGENT_COMMAND_TIMEOUT", "45")
+        fake_runtime = MagicMock()
+        fake_runtime.execute_command = AsyncMock(
+            return_value=CommandResult(exit_code=0, stdout="ok", stderr="")
+        )
+
+        await terminal({"command": "echo hi"}, fake_runtime)
+        assert fake_runtime.execute_command.call_args.kwargs["timeout"] == 45
+
+        await terminal({"command": "echo hi", "timeout": 12}, fake_runtime)
+        assert fake_runtime.execute_command.call_args.kwargs["timeout"] == 12
+
+    @pytest.mark.asyncio
+    async def test_cancelled_command_terminates_subprocess_and_reraises(
+        self, monkeypatch
+    ):
+        monkeypatch.delenv("PENTESTAGENT_UNSAFE_LOCAL", raising=False)
+        runtime = LocalRuntime(allow_unsafe_local=True)
+        py_exec = Path(sys.executable).as_posix()
+
+        task = asyncio.create_task(
+            runtime.execute_command(
+                f'{py_exec} -c "import time; time.sleep(60)"', timeout=30
+            )
+        )
+        # Wait until the real subprocess has been spawned and tracked
+        for _ in range(100):
+            if runtime._active_processes:
+                break
+            await asyncio.sleep(0.05)
+
+        assert len(runtime._active_processes) == 1
+        proc = runtime._active_processes[0]
+        assert proc.returncode is None
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert runtime._active_processes == []
+        assert proc.returncode is not None
+
+    def test_prompts_document_non_interactive_argv_only_and_no_sudo(self):
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        pa_agent = (
+            repo_root / "pentestagent" / "agents" / "prompts" / "pa_agent.jinja"
+        ).read_text(encoding="utf-8")
+        pa_crew = (
+            repo_root / "pentestagent" / "agents" / "prompts" / "pa_crew.jinja"
+        ).read_text(encoding="utf-8")
+
+        for text in (pa_agent, pa_crew):
+            lower = text.lower()
+            assert "sudo" in lower
+            assert "non-interactive" in lower
+            assert "nmap -sT" in text
+            assert "2>&1" in text
+
 
 # ---------------------------------------------------------------------------
 # DockerRuntime & DockerConfig hardening

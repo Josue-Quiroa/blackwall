@@ -139,6 +139,12 @@ class TestLocalRuntimeDisallowedCommands:
             "timeout 10 sudo nmap -sU -p 53 192.168.128.133",
             "pip install requests",
             "python3 -m pip install requests",
+            'bash -c "sudo nmap -sU 127.0.0.1"',
+            'sh -c "su root"',
+            'zsh -c "pkexec id"',
+            'powershell -Command "sudo id"',
+            'bash -c "apt-get install -y nmap"',
+            'sh -c "pip install requests"',
         ],
     )
     async def test_blocks_privilege_escalation_and_package_installers(
@@ -164,6 +170,7 @@ class TestLocalRuntimeDisallowedCommands:
             "env PERL5LIB=/tmp/perl5 nikto -h http://127.0.0.1",
             "timeout 15 openssl s_client -connect 127.0.0.1:636 -brief",
             'python3 -c "print(123)"',
+            'bash -c "echo hello"',
         ],
     )
     async def test_allows_wrapped_non_mutating_commands(
@@ -180,3 +187,32 @@ class TestLocalRuntimeDisallowedCommands:
 
         assert result.exit_code == 0
         assert exec_spy.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_injects_non_interactive_env_vars(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import os
+
+        monkeypatch.delenv("DEBIAN_FRONTEND", raising=False)
+        monkeypatch.delenv("GIT_TERMINAL_PROMPT", raising=False)
+        monkeypatch.delenv("PIP_NO_INPUT", raising=False)
+
+        fake_proc = MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate = AsyncMock(return_value=(b"ok\n", b""))
+        exec_spy = AsyncMock(return_value=fake_proc)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_spy)
+
+        runtime = LocalRuntime(allow_unsafe_local=True)
+        result = await runtime.execute_command("echo ok")
+
+        assert result.exit_code == 0
+        passed_env = exec_spy.call_args.kwargs["env"]
+        assert passed_env["DEBIAN_FRONTEND"] == "noninteractive"
+        assert passed_env["GIT_TERMINAL_PROMPT"] == "0"
+        assert passed_env["PIP_NO_INPUT"] == "1"
+        if os.name != "nt":
+            assert passed_env["SUDO_ASKPASS"] == "/bin/false"
+            assert passed_env["SSH_ASKPASS"] == "/bin/false"
+            assert passed_env["SSH_ASKPASS_REQUIRE"] == "force"
