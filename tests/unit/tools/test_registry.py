@@ -17,7 +17,6 @@ from pentestagent.tools.registry import (
     unregister_tool,
 )
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -40,10 +39,15 @@ def _make_tool(name: str = "test_tool", category: str = "general") -> Tool:
 
 @pytest.fixture(autouse=True)
 def isolated_registry():
-    """Ensure each test starts with a clean registry."""
+    """Ensure each test starts with a clean registry and restores prior tools."""
+    saved_tools = get_all_tools()
     clear_tools()
-    yield
-    clear_tools()
+    try:
+        yield
+    finally:
+        clear_tools()
+        for tool in saved_tools:
+            register_tool_instance(tool)
 
 
 # ---------------------------------------------------------------------------

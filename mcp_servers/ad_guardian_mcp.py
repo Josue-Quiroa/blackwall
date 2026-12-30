@@ -1438,9 +1438,20 @@ class AdGuardianMCPServer:
             }
 
         if method == "tools/call":
-            params = request.get("params") or {}
+            raw_params = request.get("params")
+            if raw_params is None:
+                params: dict[str, Any] = {}
+            elif not isinstance(raw_params, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "params must be a JSON object"},
+                }
+            else:
+                params = raw_params
             tool_name = params.get("name")
-            arguments = params.get("arguments") or {}
+            raw_arguments = params.get("arguments")
+            arguments: Any = {} if raw_arguments is None else raw_arguments
             if not isinstance(tool_name, str) or not tool_name:
                 return {
                     "jsonrpc": "2.0",
@@ -1520,8 +1531,11 @@ def main() -> None:
                 "id": None,
                 "error": {"code": -32700, "message": "Parse error"},
             }
-            stdout.write(json.dumps(error_resp, separators=(",", ":")) + "\n")
-            stdout.flush()
+            try:
+                stdout.write(json.dumps(error_resp, separators=(",", ":")) + "\n")
+                stdout.flush()
+            except (BrokenPipeError, OSError):
+                break
             continue
 
         if not isinstance(request, dict):
@@ -1529,10 +1543,13 @@ def main() -> None:
 
         response = server.handle_request(request)
         if response is not None:
-            stdout.write(
-                json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n"
-            )
-            stdout.flush()
+            try:
+                stdout.write(
+                    json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n"
+                )
+                stdout.flush()
+            except (BrokenPipeError, OSError):
+                break
 
 
 if __name__ == "__main__":

@@ -650,3 +650,192 @@ class TestConversationStoreHardening:
         idx_data = json.loads((tmp_path / "conversations" / "index.json").read_text(encoding="utf-8"))
         assert isinstance(idx_data, list)
         assert len(idx_data) == 20
+
+
+# ---------------------------------------------------------------------------
+# 11. Phase 1 gap-closure regressions
+# ---------------------------------------------------------------------------
+
+
+class TestPhase1GapClosures:
+    @pytest.mark.timeout(5)
+    def test_mcp_tools_outgoing_queue_isolated_per_event_loop_and_utc_aware(self):
+        async def _use_queue(msg_id: int):
+            q = mcp_tools.get_outgoing_queue()
+            await q.put({"id": msg_id})
+            item = await q.get()
+            return q, item
+
+        q1, item1 = asyncio.run(_use_queue(1))
+        q2, item2 = asyncio.run(_use_queue(2))
+        assert q1 is not q2
+        assert item1 == {"id": 1}
+        assert item2 == {"id": 2}
+
+        ts = mcp_tools._utc_now_iso()
+        assert "+00:00" in ts or ts.endswith("Z")
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    async def test_worker_pool_reset_cancels_tasks_and_clears_state(self):
+        from pentestagent.agents.crew.models import AgentWorker
+
+        pool = WorkerPool(llm=MagicMock(), tools=[], runtime=MagicMock(), target="10.0.0.1")
+        cancelled = asyncio.Event()
+
+        async def _sleeper():
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        bg = asyncio.create_task(_sleeper())
+        await asyncio.sleep(0)
+        pool._workers["agent-0"] = AgentWorker(id="agent-0", task="work")
+        pool._tasks["agent-0"] = bg
+        pool._results["agent-0"] = "partial"
+        pool._next_id = 3
+
+        await pool.reset()
+
+        assert cancelled.is_set()
+        assert bg.cancelled()
+        assert pool._workers == {}
+        assert pool._tasks == {}
+        assert pool._results == {}
+        assert pool._next_id == 0
+
+    @pytest.mark.timeout(5)
+    @pytest.mark.parametrize("target_kind", ["notes", "token_tracker", "conversation_store"])
+    def test_atomic_write_closes_fd_and_cleans_tmp_when_fdopen_fails(
+        self, tmp_path: Path, monkeypatch, target_kind: str
+    ):
+        import os
+
+        closed_fds: list[int] = []
+        real_close = os.close
+
+        def _spy_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        def _boom_fdopen(*args, **kwargs):
+            raise OSError("simulated fdopen failure")
+
+        monkeypatch.setattr(os, "close", _spy_close)
+        monkeypatch.setattr(os, "fdopen", _boom_fdopen)
+
+        if target_kind == "notes":
+            nf = tmp_path / "notes.json"
+            notes_module.set_notes_file(nf)
+            notes_module._notes["k"] = {"content": "v", "category": "info"}
+            try:
+                with pytest.raises(OSError, match="simulated fdopen failure"):
+                    notes_module._save_notes_unlocked()
+            finally:
+                notes_module._notes.clear()
+                notes_module._custom_notes_file = None
+        elif target_kind == "token_tracker":
+            df = tmp_path / "token_usage.json"
+            token_tracker.set_data_file(df)
+            try:
+                with pytest.raises(OSError, match="simulated fdopen failure"):
+                    token_tracker._save_unlocked()
+            finally:
+                token_tracker._custom_data_file = None
+        else:
+            from pentestagent.interface.conversation_store import _atomic_write_text
+
+            with pytest.raises(OSError, match="simulated fdopen failure"):
+                _atomic_write_text(tmp_path / "conv.json", "{}")
+
+        assert len(closed_fds) == 1
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    @pytest.mark.timeout(30)
+    def test_budget_invalid_env_rate_logs_and_fails_closed(self, monkeypatch, caplog):
+        import logging
+        from unittest.mock import patch
+
+        from pentestagent.llm.budget import (
+            BudgetCircuitBreaker,
+            BudgetExceededError,
+            BudgetLimits,
+        )
+
+        monkeypatch.setenv("COST_PER_MILLION", "not-a-number")
+        breaker = BudgetCircuitBreaker(global_limits=BudgetLimits(max_cost_usd=1.0))
+
+        with (
+            caplog.at_level(logging.WARNING, logger="pentestagent.llm.budget"),
+            patch("litellm.completion_cost", return_value=0.0),
+            patch("litellm.cost_per_token", side_effect=Exception("unknown")),
+        ):
+            with pytest.raises(BudgetExceededError) as exc_info:
+                breaker.check_before_call(model="openai/mystery/unpriced")
+
+        assert exc_info.value.limit_type == "unpriced_model"
+        assert any("COST_PER_MILLION" in m for m in caplog.messages)
+
+    @pytest.mark.timeout(5)
+    def test_budget_rejects_nan_cost_in_ledger_and_child_usage(self, tmp_path: Path):
+        from pentestagent.llm.budget import (
+            BudgetCircuitBreaker,
+            BudgetExceededError,
+            BudgetLimits,
+        )
+
+        ledger = tmp_path / "budget.json"
+        ledger.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "global_limits": {"max_cost_usd": 1.0, "max_steps": 5},
+                    "records": [
+                        {
+                            "record_id": "r1",
+                            "model": "gpt-4o",
+                            "prompt_tokens": 10,
+                            "completion_tokens": 5,
+                            "cost_usd": float("nan"),
+                            "steps": 1,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(BudgetExceededError) as exc_info:
+            BudgetCircuitBreaker(
+                global_limits=BudgetLimits(max_cost_usd=1.0),
+                ledger_path=ledger,
+            )
+        assert exc_info.value.limit_type == "ledger_corrupted"
+
+        breaker = BudgetCircuitBreaker(global_limits=BudgetLimits(max_cost_usd=1.0))
+        with pytest.raises(ValueError, match="cost_usd"):
+            breaker.merge_child_usage({"task_id": "t1", "cost_usd": float("nan"), "steps": 1})
+
+    @pytest.mark.timeout(5)
+    def test_validation_logs_warnings_and_fails_closed(self, monkeypatch, caplog):
+        import logging
+
+        import pentestagent.workspaces.validation as validation
+
+        with caplog.at_level(logging.WARNING, logger="pentestagent.workspaces.validation"):
+            assert validation.is_target_in_scope("10.0.0.1", ["10.0.0.0/999"]) is False
+            assert validation.is_target_in_scope("../bad", ["10.0.0.1"]) is False
+
+            def _explode(*args, **kwargs):
+                raise RuntimeError("validator crash")
+
+            monkeypatch.setattr(validation, "is_target_in_scope", _explode)
+            with pytest.raises(validation.ScopeError):
+                validation.enforce_scope(
+                    "terminal",
+                    {"command": "curl http://10.0.0.2/"},
+                    explicit_scope=["10.0.0.1"],
+                )
+
+        assert any("fail-closed" in m for m in caplog.messages)
