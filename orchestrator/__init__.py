@@ -1,5 +1,18 @@
-"""Blackwall Phase 1 orchestrator: contracts, SQLite WAL state, and state machine."""
+"""Blackwall orchestrator: contracts, SQLite WAL state, state machine, and artifacts."""
 
+from .artifacts import (
+    ArtifactMiddleware,
+    ArtifactPolicy,
+    ArtifactProcessResult,
+    ArtifactStore,
+    compute_command_hash,
+    create_artifact_tools,
+    extract_exit_code,
+    grep_artifact,
+    read_artifact_lines,
+    sanitize_filename_segment,
+    sanitize_output_text,
+)
 from .contracts import (
     ArtifactRecord,
     CampaignRecord,
@@ -33,7 +46,11 @@ from .state_machine import (
 )
 
 __all__ = [
+    "ArtifactMiddleware",
+    "ArtifactPolicy",
+    "ArtifactProcessResult",
     "ArtifactRecord",
+    "ArtifactStore",
     "CampaignNotFoundError",
     "CampaignRecord",
     "CampaignSpec",
@@ -60,6 +77,13 @@ __all__ = [
     "VALID_TRANSITIONS",
     "WorkerResult",
     "WorkerStatus",
+    "compute_command_hash",
+    "create_artifact_tools",
+    "extract_exit_code",
+    "grep_artifact",
     "is_valid_transition",
+    "read_artifact_lines",
+    "sanitize_filename_segment",
+    "sanitize_output_text",
     "validate_dag",
 ]
