@@ -318,10 +318,25 @@ class TestDockerRuntimeHardening:
     @pytest.mark.asyncio
     async def test_browser_navigate_uses_safe_argv_not_bash_c(self):
         fake_container = MagicMock()
-        exec_res = MagicMock()
-        exec_res.exit_code = 0
-        exec_res.output = (b"<html>ok</html>", b"")
-        fake_container.exec_run.return_value = exec_res
+        recorded_cmds: list[list[str]] = []
+        created_path: list[str] = []
+
+        def _fake_exec_run(*args, **kwargs):
+            cmd = kwargs.get("cmd") if "cmd" in kwargs else args[0]
+            recorded_cmds.append(list(cmd))
+            res = MagicMock()
+            res.exit_code = 0
+            if cmd[0] == "mktemp":
+                temp_path = f"/var/tmp/{cmd[2].replace('XXXXXX', 'a1b2c3')}"
+                created_path.append(temp_path)
+                res.output = (f"{temp_path}\n".encode(), b"")
+            elif cmd[0] == "head":
+                res.output = (b"<html>ok</html>", b"")
+            else:
+                res.output = (b"", b"")
+            return res
+
+        fake_container.exec_run.side_effect = _fake_exec_run
 
         rt = DockerRuntime()
         rt.container = fake_container
@@ -330,10 +345,13 @@ class TestDockerRuntimeHardening:
         result = await rt.browser_action("navigate", url=evil_url)
 
         assert "error" not in result
-        first_call = fake_container.exec_run.call_args_list[0]
-        cmd = first_call.kwargs.get("cmd") if "cmd" in first_call.kwargs else first_call.args[0]
-        assert cmd == ["curl", "-s", "-L", "-o", "/tmp/page.html", "--", evil_url]
-        assert "bash" not in cmd
+        assert result["content"] == "<html>ok</html>"
+        assert len(created_path) == 1
+        temp_path = created_path[0]
+        assert temp_path != "/tmp/page.html"
+        assert all("bash" not in cmd for cmd in recorded_cmds)
+        assert ["curl", "-s", "-L", "-o", temp_path, "--", evil_url] in recorded_cmds
+        assert ["rm", "-f", "--", temp_path] in recorded_cmds
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_port", [True, False, 0, -1, 65536, "8080", "8080; id", None])
