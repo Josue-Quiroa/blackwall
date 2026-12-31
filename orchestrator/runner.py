@@ -7,7 +7,7 @@ import math
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from pentestagent.llm.budget import BudgetCircuitBreaker, BudgetExceededError
 from pentestagent.store.sqlite_store import FactStore, redact_secrets_in_text
@@ -18,9 +18,11 @@ from .contracts import (
     CampaignStatus,
     StrategistAction,
     TaskRecord,
+    TaskStatus,
     WorkerStatus,
 )
 from .db import OrchestratorDB
+from .profiles import UnknownToolProfileError
 from .snapshot import SnapshotBuilder
 from .state_machine import (
     CampaignNotFoundError,
@@ -29,6 +31,9 @@ from .state_machine import (
 )
 from .strategist import Strategist, StrategistBudgetExceededError, StrategistSchemaError
 from .worker import EphemeralWorker, WorkerBudgetExceededError
+
+if TYPE_CHECKING:
+    from .tui_state import CampaignEvent
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +109,7 @@ class CampaignRunner:
         fact_store: Optional[FactStore] = None,
         budget_breaker: Optional[BudgetCircuitBreaker] = None,
         config: Optional[RunnerConfig] = None,
+        on_event: Optional[Callable[[CampaignEvent], None]] = None,
     ) -> None:
         if worker is None and worker_factory is None:
             raise ValueError("CampaignRunner requires either worker or worker_factory")
@@ -120,6 +126,56 @@ class CampaignRunner:
         )
         self.budget_breaker = budget_breaker
         self.config = config if config is not None else RunnerConfig()
+        self.on_event = on_event
+
+    def _build_queue_counts(self, campaign_id: str) -> dict[str, int]:
+        counts: dict[str, int] = {status.value: 0 for status in TaskStatus}
+        for task in self.db.list_tasks(campaign_id, limit=5000):
+            counts[task.status.value] = counts.get(task.status.value, 0) + 1
+        return counts
+
+    def _emit_event(
+        self,
+        campaign_id: str,
+        event_type: object,
+        *,
+        message: str = "",
+        task: Optional[TaskRecord] = None,
+        planner_cycle: Optional[int] = None,
+        campaign_status: Optional[str] = None,
+    ) -> None:
+        if self.on_event is None:
+            return
+        from .tui_state import CampaignEvent, CampaignEventType
+
+        ev_type = event_type if isinstance(event_type, CampaignEventType) else CampaignEventType(str(event_type))
+        camp = self.db.get_campaign(campaign_id)
+        queue_counts = self._build_queue_counts(campaign_id) if camp is not None else {}
+        event = CampaignEvent(
+            event_type=ev_type,
+            campaign_id=campaign_id,
+            campaign_status=campaign_status or (camp.status.value if camp else None),
+            task_id=task.id if task is not None else None,
+            phase=task.phase.value if task is not None else None,
+            tool_profile=task.tool_profile if task is not None else None,
+            attempts=task.attempts if task is not None else None,
+            max_attempts=task.max_attempts if task is not None else None,
+            task_steps=task.steps_used if task is not None else None,
+            task_max_steps=task.max_steps if task is not None else None,
+            task_cost_usd=task.cost_used_usd if task is not None else None,
+            task_max_cost_usd=task.max_cost_usd if task is not None else None,
+            campaign_steps=camp.steps_used if camp is not None else None,
+            campaign_max_steps=camp.max_steps if camp is not None else None,
+            campaign_cost_usd=camp.cost_used_usd if camp is not None else None,
+            campaign_max_cost_usd=camp.max_cost_usd if camp is not None else None,
+            queue_counts=queue_counts,
+            message=redact_secrets_in_text(message)[:400],
+            planner_cycle=planner_cycle,
+        )
+        try:
+            self.on_event(event)
+        except Exception as exc:
+            logger.warning("CampaignRunner on_event callback failed: %s", exc)
 
     def _effective_limits(self, campaign: CampaignRecord) -> tuple[float, int]:
         eff_cost = campaign.max_cost_usd
@@ -224,6 +280,23 @@ class CampaignRunner:
                 "tasks_executed": tasks_executed,
             },
         )
+        from .tui_state import CampaignEventType
+
+        if status is CampaignStatus.COMPLETED:
+            ui_ev = CampaignEventType.CAMPAIGN_COMPLETED
+        elif status is CampaignStatus.BUDGET_EXCEEDED:
+            ui_ev = CampaignEventType.BUDGET_EXCEEDED
+        elif status is CampaignStatus.PAUSED:
+            ui_ev = CampaignEventType.CAMPAIGN_PAUSED
+        else:
+            ui_ev = CampaignEventType.CAMPAIGN_FAILED
+        self._emit_event(
+            campaign_id,
+            ui_ev,
+            message=stop_reason,
+            planner_cycle=planner_cycles,
+            campaign_status=status.value,
+        )
         return CampaignRunResult(
             campaign=updated,
             planner_cycles=planner_cycles,
@@ -239,11 +312,22 @@ class CampaignRunner:
         campaign_id: Optional[str] = None,
     ) -> CampaignRunResult:
         """Create a new campaign record and run the orchestration loop."""
+        from .tui_state import CampaignEventType
+
         campaign = self.db.create_campaign(spec, campaign_id=campaign_id)
+        self._emit_event(
+            campaign.id,
+            CampaignEventType.CAMPAIGN_STARTED,
+            message=f"Started campaign {campaign.name}",
+            planner_cycle=0,
+            campaign_status=campaign.status.value,
+        )
         return await self._run_loop(campaign.id)
 
     async def resume_campaign(self, campaign_id: str) -> CampaignRunResult:
         """Resume an existing campaign from SQLite after pause or crash."""
+        from .tui_state import CampaignEventType
+
         campaign = self.db.get_campaign(campaign_id)
         if campaign is None:
             raise CampaignNotFoundError(f"Campaign not found: {campaign_id!r}")
@@ -257,6 +341,12 @@ class CampaignRunner:
             )
         if campaign.status is CampaignStatus.PAUSED:
             self.db.update_campaign_status(campaign_id, CampaignStatus.RUNNING)
+        self._emit_event(
+            campaign_id,
+            CampaignEventType.CAMPAIGN_RESUMED,
+            message=f"Resumed campaign {campaign_id}",
+            campaign_status=CampaignStatus.RUNNING.value,
+        )
         return await self._run_loop(campaign_id)
 
     async def _run_loop(self, campaign_id: str) -> CampaignRunResult:
@@ -312,6 +402,14 @@ class CampaignRunner:
                         )
 
                     planner_cycles += 1
+                    from .tui_state import CampaignEventType
+
+                    self._emit_event(
+                        campaign_id,
+                        CampaignEventType.PLANNER_CYCLE,
+                        message=f"Planning cycle {planner_cycles}/{self.config.max_planner_cycles}",
+                        planner_cycle=planner_cycles,
+                    )
                     snapshot = self.snapshot_builder.build_strategist_snapshot(
                         campaign_id,
                         planner_cycle=planner_cycles,
@@ -445,12 +543,21 @@ class CampaignRunner:
                 worker_ctx = self.snapshot_builder.build_worker_context(
                     campaign_id, next_task
                 )
-                active_worker = self._resolve_worker(next_task)
                 last_task_id = next_task.id
-
                 try:
+                    active_worker = self._resolve_worker(next_task)
                     worker_result = await active_worker.run(
                         next_task, initial_context=worker_ctx.text
+                    )
+                except UnknownToolProfileError as exc:
+                    return self._finalize_campaign(
+                        campaign_id=campaign_id,
+                        status=CampaignStatus.FAILED,
+                        event_type="campaign_aborted",
+                        stop_reason=f"unknown_tool_profile: {exc}",
+                        planner_cycles=planner_cycles,
+                        tasks_executed=tasks_executed,
+                        anchor_task_id=next_task.id,
                     )
                 except WorkerBudgetExceededError as exc:
                     tasks_executed += 1
@@ -486,6 +593,22 @@ class CampaignRunner:
                         "cost_used_usd": worker_result.cost_used_usd,
                         "new_facts_count": worker_result.new_facts_count,
                     },
+                )
+                refreshed_task = self.db.get_task(next_task.id)
+                from .tui_state import CampaignEventType
+
+                if refreshed_task is not None and refreshed_task.status is TaskStatus.STUCK:
+                    done_ev = CampaignEventType.TASK_STUCK
+                elif refreshed_task is not None and refreshed_task.status is TaskStatus.EXHAUSTED:
+                    done_ev = CampaignEventType.TASK_EXHAUSTED
+                else:
+                    done_ev = CampaignEventType.TASK_FINISHED
+                self._emit_event(
+                    campaign_id,
+                    done_ev,
+                    message=worker_result.summary,
+                    task=refreshed_task or next_task,
+                    planner_cycle=planner_cycles,
                 )
 
                 needs_replan = (

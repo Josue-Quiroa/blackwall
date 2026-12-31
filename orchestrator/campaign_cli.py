@@ -1,0 +1,969 @@
+"""CLI subcommands for orchestrated Blackwall campaigns (run, resume, status, inspect)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import math
+import os
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Optional
+
+from rich.console import Console
+from rich.table import Table
+
+from pentestagent.config.constants import DEFAULT_MODEL
+from pentestagent.llm.budget import BudgetCircuitBreaker, BudgetLimits
+from pentestagent.store import FactStore, get_facts_db_path, set_facts_db_path
+from pentestagent.store.sqlite_store import redact_secrets_in_text
+from pentestagent.tools.registry import Tool
+from pentestagent.workspaces.validation import (
+    ScopeError,
+    load_targets_file,
+    validate_scope,
+)
+
+from .artifacts import ArtifactStore
+from .contracts import CampaignSpec, CampaignStatus, TaskRecord, TaskStatus
+from .db import OrchestratorDB
+from .profiles import build_profiled_worker_factory
+from .runner import CampaignRunner, CampaignRunResult, RunnerConfig
+from .snapshot import SnapshotBuilder
+from .state_machine import TaskStateMachine
+from .strategist import Strategist
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_INVALID_ARGS = 2
+EXIT_INTERRUPTED = 130
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class CampaignRuntimeDeps:
+    """Runtime dependencies injected into ``campaign run`` / ``campaign resume``."""
+
+    llm: Any
+    runtime: Any
+    available_tools: list[Tool]
+    mcp_manager: Any = None
+    cleanup: Optional[Callable[[], Awaitable[None]]] = None
+
+
+DepsFactory = Callable[..., Awaitable[CampaignRuntimeDeps]]
+
+
+_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{6,}")
+_TOKEN_FLAG_RE = re.compile(r"(?i)(--token(?:=|\s+))[^\s\"']+")
+
+
+def _safe_text(value: Optional[str], *, max_len: int = 240) -> str:
+    redacted = redact_secrets_in_text(str(value or ""))
+    redacted = _BEARER_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _TOKEN_FLAG_RE.sub(r"\1[REDACTED]", redacted)
+    cleaned = redacted.replace("\r", " ").replace("\n", " ").strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max(0, max_len - 3)] + "..."
+
+
+def _safe_artifact_display_path(
+    file_path: str,
+    *,
+    workspace_dir: Optional[Path] = None,
+    campaign_id: Optional[str] = None,
+) -> str:
+    """Return a bounded, relative display path that never exposes host absolute prefixes."""
+    raw = str(file_path or "").strip()
+    if not raw:
+        return ""
+    if workspace_dir is not None:
+        try:
+            rel = Path(raw).resolve(strict=False).relative_to(
+                workspace_dir.resolve(strict=False)
+            )
+            return redact_secrets_in_text(rel.as_posix())
+        except ValueError as exc:
+            logger.debug("Artifact path outside workspace_dir: %s", exc)
+
+    is_abs = (
+        PureWindowsPath(raw).is_absolute()
+        or PurePosixPath(raw).is_absolute()
+        or raw.startswith("\\\\")
+    )
+    normalized = raw.replace("\\", "/")
+    if not is_abs and ".." not in PurePosixPath(normalized).parts:
+        return redact_secrets_in_text(normalized)
+
+    parts = [p for p in normalized.split("/") if p and p not in (".", "..")]
+    if "artifacts" in parts:
+        idx = parts.index("artifacts")
+        tail = "/".join(parts[max(0, idx - 1) :])
+        return redact_secrets_in_text(tail)
+    if campaign_id and campaign_id in parts:
+        idx = parts.index(campaign_id)
+        tail = "/".join(parts[idx:])
+        return redact_secrets_in_text(tail)
+    basename = parts[-1] if parts else "artifact"
+    return redact_secrets_in_text(basename)
+
+
+def _resolve_db_path(args: argparse.Namespace) -> Path:
+    raw = getattr(args, "db_path", None)
+    if raw:
+        return Path(str(raw))
+    return get_facts_db_path()
+
+
+def _resolve_workspace_dir(args: argparse.Namespace, db_path: Path) -> Path:
+    raw = getattr(args, "workspace_dir", None)
+    if raw:
+        return Path(str(raw))
+    return db_path.parent / "campaign_artifacts"
+
+
+def _resolve_runtime_flags(args: argparse.Namespace, console: Console) -> tuple[bool, bool, bool]:
+    use_docker_flag = bool(getattr(args, "docker", False))
+    unsafe_local_flag = bool(getattr(args, "unsafe_local", False))
+    if use_docker_flag and unsafe_local_flag:
+        console.print("[red]Error: --docker and --unsafe-local cannot be used together.[/red]")
+        return True, False, False
+    if unsafe_local_flag:
+        console.print(
+            "[yellow]WARNING: --unsafe-local disables Docker isolation.[/yellow]"
+        )
+        return False, True, True
+    return True, False, True
+
+
+def _validate_positive_finite_float(value: Any, name: str) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0:
+        return None
+    return fval
+
+
+def _validate_positive_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 1:
+        return None
+    return value
+
+
+def _collect_scope(args: argparse.Namespace) -> list[str]:
+    target = getattr(args, "target", None)
+    cli_scope = getattr(args, "scope", None)
+    targets_file = getattr(args, "targets_file", None)
+
+    combined: list[str] = []
+    if target:
+        combined.append(str(target).strip())
+    if cli_scope:
+        for raw_entry in cli_scope:
+            for part in str(raw_entry).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    combined.append(cleaned)
+    if targets_file:
+        combined.extend(load_targets_file(targets_file))
+
+    if not combined:
+        raise ScopeError("--target, --scope, or --targets-file is required")
+    return list(validate_scope(combined))
+
+
+def _build_queue_counts(tasks: list[TaskRecord]) -> dict[str, int]:
+    counts: dict[str, int] = {status.value: 0 for status in TaskStatus}
+    for task in tasks:
+        counts[task.status.value] = counts.get(task.status.value, 0) + 1
+    return counts
+
+
+def _result_exit_code(result: CampaignRunResult) -> int:
+    if result.interrupted or result.campaign.status is CampaignStatus.PAUSED:
+        return EXIT_INTERRUPTED
+    if result.campaign.status is CampaignStatus.COMPLETED:
+        return EXIT_OK
+    return EXIT_FAILED
+
+
+def _print_run_summary(console: Console, result: CampaignRunResult) -> None:
+    c = result.campaign
+    table = Table(title="Campaign Run Summary")
+    table.add_column("Field", style="cyan")
+    table.add_column("Value")
+    table.add_row("Campaign ID", c.id)
+    table.add_row("Status", c.status.value)
+    table.add_row("Planner Cycles", str(result.planner_cycles))
+    table.add_row("Tasks Executed", str(result.tasks_executed))
+    table.add_row("Cost USD", f"${c.cost_used_usd:.4f} / ${c.max_cost_usd:.4f}")
+    table.add_row("Steps", f"{c.steps_used} / {c.max_steps}")
+    table.add_row("Stop Reason", _safe_text(result.stop_reason, max_len=300))
+    console.print(table)
+
+
+async def _build_default_runtime_deps(
+    *,
+    model: str,
+    use_docker: bool,
+    unsafe_local: bool,
+    no_mcp: bool,
+    budget_breaker: Optional[BudgetCircuitBreaker],
+) -> CampaignRuntimeDeps:
+    from pentestagent.llm import LLM, ModelConfig
+    from pentestagent.tools import get_all_tools
+
+    if not use_docker:
+        allow_unsafe = unsafe_local or os.environ.get("PENTESTAGENT_UNSAFE_LOCAL") == "1"
+        if not allow_unsafe:
+            raise RuntimeError(
+                "LocalRuntime is disabled by default. Use DockerRuntime or --unsafe-local."
+            )
+        from pentestagent.runtime.runtime import LocalRuntime
+
+        runtime: Any = LocalRuntime(allow_unsafe_local=True)
+    else:
+        from pentestagent.runtime.docker_runtime import DockerRuntime
+
+        runtime = DockerRuntime()
+
+    await runtime.start()
+    available_tools = list(get_all_tools())
+    mcp_manager: Any = None
+
+    if not no_mcp:
+        from pentestagent.mcp import MCPManager
+
+        mcp_manager = MCPManager()
+        mcp_tools = await mcp_manager.connect_all()
+        available_tools.extend(mcp_tools)
+        if hasattr(runtime, "mcp_manager"):
+            runtime.mcp_manager = mcp_manager
+
+    llm = LLM(
+        model=model,
+        config=ModelConfig(temperature=0.7),
+        budget_breaker=budget_breaker,
+    )
+
+    async def _cleanup() -> None:
+        if mcp_manager is not None:
+            await mcp_manager.disconnect_all()
+        await runtime.stop()
+
+    return CampaignRuntimeDeps(
+        llm=llm,
+        runtime=runtime,
+        available_tools=available_tools,
+        mcp_manager=mcp_manager,
+        cleanup=_cleanup,
+    )
+
+
+def register_campaign_subparser(subparsers: Any) -> argparse.ArgumentParser:
+    """Register the ``campaign`` CLI subcommand group on ``subparsers``."""
+    campaign_parser = subparsers.add_parser(
+        "campaign", help="Manage orchestrated multi-phase campaigns"
+    )
+    camp_sub = campaign_parser.add_subparsers(
+        dest="campaign_command", help="Campaign commands"
+    )
+
+    # campaign run
+    run_p = camp_sub.add_parser("run", help="Start a new orchestrated campaign")
+    run_p.add_argument("--target", "-t", default=None, help="Primary target host/IP/CIDR")
+    run_p.add_argument(
+        "--scope",
+        action="append",
+        default=None,
+        help="Additional in-scope targets/CIDRs (repeatable or comma-separated)",
+    )
+    run_p.add_argument(
+        "--targets-file",
+        default=None,
+        dest="targets_file",
+        help="File containing in-scope targets/CIDRs",
+    )
+    run_p.add_argument(
+        "--max-cost",
+        "--max-cost-usd",
+        type=float,
+        default=None,
+        dest="max_cost",
+        help="Hard maximum campaign cost in USD (required, > 0)",
+    )
+    run_p.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        dest="max_steps",
+        help="Hard maximum campaign LLM steps (required, >= 1)",
+    )
+    run_p.add_argument("--name", default=None, help="Optional campaign name")
+    run_p.add_argument(
+        "--objective",
+        default=None,
+        help="Optional campaign objective description",
+    )
+    run_p.add_argument(
+        "--model",
+        "-m",
+        default=DEFAULT_MODEL,
+        help="LLM model identifier",
+    )
+    run_p.add_argument(
+        "--docker",
+        "-d",
+        action="store_true",
+        help="Run tools inside Docker container (default)",
+    )
+    run_p.add_argument(
+        "--unsafe-local",
+        action="store_true",
+        dest="unsafe_local",
+        help="Run tools directly on host without Docker isolation",
+    )
+    run_p.add_argument(
+        "--db",
+        "--facts-db",
+        default=None,
+        dest="db_path",
+        help="SQLite database path (defaults to shared FactStore DB)",
+    )
+    run_p.add_argument(
+        "--workspace-dir",
+        default=None,
+        dest="workspace_dir",
+        help="Artifact storage directory for the campaign",
+    )
+    run_p.add_argument(
+        "--no-mcp",
+        action="store_true",
+        default=False,
+        dest="no_mcp",
+        help="Skip connecting external MCP servers",
+    )
+    run_p.add_argument(
+        "--max-planner-cycles",
+        type=int,
+        default=20,
+        dest="max_planner_cycles",
+        help="Maximum Strategist planning cycles (default: 20)",
+    )
+    run_p.add_argument(
+        "--pricing-file",
+        default=None,
+        dest="pricing_file",
+        help="Optional JSON model pricing table",
+    )
+
+    # campaign resume
+    res_p = camp_sub.add_parser("resume", help="Resume an existing campaign")
+    res_p.add_argument("campaign_id", help="Campaign ID to resume")
+    res_p.add_argument(
+        "--model",
+        "-m",
+        default=DEFAULT_MODEL,
+        help="LLM model identifier",
+    )
+    res_p.add_argument(
+        "--docker",
+        "-d",
+        action="store_true",
+        help="Run tools inside Docker container (default)",
+    )
+    res_p.add_argument(
+        "--unsafe-local",
+        action="store_true",
+        dest="unsafe_local",
+        help="Run tools directly on host without Docker isolation",
+    )
+    res_p.add_argument(
+        "--db",
+        "--facts-db",
+        default=None,
+        dest="db_path",
+        help="SQLite database path (defaults to shared FactStore DB)",
+    )
+    res_p.add_argument(
+        "--workspace-dir",
+        default=None,
+        dest="workspace_dir",
+        help="Artifact storage directory for the campaign",
+    )
+    res_p.add_argument(
+        "--no-mcp",
+        action="store_true",
+        default=False,
+        dest="no_mcp",
+        help="Skip connecting external MCP servers",
+    )
+    res_p.add_argument(
+        "--max-planner-cycles",
+        type=int,
+        default=20,
+        dest="max_planner_cycles",
+        help="Maximum Strategist planning cycles (default: 20)",
+    )
+    res_p.add_argument(
+        "--pricing-file",
+        default=None,
+        dest="pricing_file",
+        help="Optional JSON model pricing table",
+    )
+
+    # campaign status
+    stat_p = camp_sub.add_parser("status", help="Show campaign status and budget")
+    stat_p.add_argument("campaign_id", help="Campaign ID to query")
+    stat_p.add_argument(
+        "--db",
+        "--facts-db",
+        default=None,
+        dest="db_path",
+        help="SQLite database path (defaults to shared FactStore DB)",
+    )
+
+    # campaign inspect
+    insp_p = camp_sub.add_parser(
+        "inspect", help="Inspect task queue, failed attempts, and artifacts"
+    )
+    insp_p.add_argument("campaign_id", help="Campaign ID to inspect")
+    insp_p.add_argument(
+        "--failed-attempts",
+        action="store_true",
+        default=False,
+        dest="failed_attempts",
+        help="Include negative memory (failed_attempts) table",
+    )
+    insp_p.add_argument(
+        "--artifacts",
+        action="store_true",
+        default=False,
+        dest="artifacts",
+        help="Include persisted artifacts table with safe relative paths",
+    )
+    insp_p.add_argument(
+        "--task",
+        default=None,
+        dest="task_id",
+        help="Filter rows to a specific task ID",
+    )
+    insp_p.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="Maximum rows per section (default: 50)",
+    )
+    insp_p.add_argument(
+        "--db",
+        "--facts-db",
+        default=None,
+        dest="db_path",
+        help="SQLite database path (defaults to shared FactStore DB)",
+    )
+    insp_p.add_argument(
+        "--workspace-dir",
+        default=None,
+        dest="workspace_dir",
+        help="Artifact workspace directory for relative path rendering",
+    )
+
+    return campaign_parser
+
+
+def _build_breaker(
+    *,
+    max_cost_usd: float,
+    max_steps: int,
+    pricing_file: Optional[str],
+) -> BudgetCircuitBreaker:
+    if pricing_file:
+        return BudgetCircuitBreaker.from_env_and_cli(
+            max_cost_usd=max_cost_usd,
+            max_steps=max_steps,
+            pricing_file=pricing_file,
+            actor="campaign_root",
+        )
+    return BudgetCircuitBreaker(
+        global_limits=BudgetLimits(max_cost_usd=max_cost_usd, max_steps=max_steps),
+    )
+
+
+def handle_campaign_run(
+    args: argparse.Namespace,
+    *,
+    console: Optional[Console] = None,
+    deps_factory: Optional[DepsFactory] = None,
+) -> int:
+    """Execute ``pentestagent campaign run``."""
+    out = console if console is not None else Console()
+    use_docker, unsafe_local, flags_ok = _resolve_runtime_flags(args, out)
+    if not flags_ok:
+        return EXIT_INVALID_ARGS
+
+    max_cost = _validate_positive_finite_float(getattr(args, "max_cost", None), "max_cost")
+    if max_cost is None:
+        out.print("[red]Error: --max-cost must be a positive finite number.[/red]")
+        return EXIT_INVALID_ARGS
+
+    max_steps = _validate_positive_int(getattr(args, "max_steps", None))
+    if max_steps is None:
+        out.print("[red]Error: --max-steps must be a positive integer.[/red]")
+        return EXIT_INVALID_ARGS
+
+    max_cycles = _validate_positive_int(getattr(args, "max_planner_cycles", 20))
+    if max_cycles is None:
+        out.print("[red]Error: --max-planner-cycles must be a positive integer.[/red]")
+        return EXIT_INVALID_ARGS
+
+    model = str(getattr(args, "model", None) or DEFAULT_MODEL or "")
+    if not model and deps_factory is None:
+        out.print("[red]Error: No model configured. Pass --model or set PENTESTAGENT_MODEL.[/red]")
+        return EXIT_INVALID_ARGS
+
+    try:
+        scope = _collect_scope(args)
+    except ScopeError as exc:
+        out.print(f"[red]Error: {_safe_text(str(exc))}[/red]")
+        return EXIT_INVALID_ARGS
+
+    primary_target = str(getattr(args, "target", None) or scope[0])
+    name = str(getattr(args, "name", None) or f"Campaign {primary_target}")
+    objective = str(
+        getattr(args, "objective", None)
+        or f"Assess and verify security exposure for authorized scope ({primary_target})."
+    )
+    spec = CampaignSpec(
+        name=name,
+        objective=objective,
+        target_scope=scope,
+        max_cost_usd=max_cost,
+        max_steps=max_steps,
+    )
+
+    db_path = _resolve_db_path(args)
+    workspace_dir = _resolve_workspace_dir(args, db_path)
+    pricing_file = getattr(args, "pricing_file", None)
+    no_mcp = bool(getattr(args, "no_mcp", False))
+
+    async def _execute() -> int:
+        set_facts_db_path(db_path)
+        db = OrchestratorDB(db_path)
+        fact_store = FactStore(db_path)
+        deps: Optional[CampaignRuntimeDeps] = None
+        try:
+            breaker = _build_breaker(
+                max_cost_usd=max_cost,
+                max_steps=max_steps,
+                pricing_file=pricing_file,
+            )
+            factory = deps_factory or _build_default_runtime_deps
+            deps = await factory(
+                model=model or "test-model",
+                use_docker=use_docker,
+                unsafe_local=unsafe_local,
+                no_mcp=no_mcp,
+                budget_breaker=breaker,
+            )
+            store = ArtifactStore(db, workspace_dir)
+            sm = TaskStateMachine(db)
+            strategist = Strategist(
+                db=db, llm=deps.llm, state_machine=sm, budget_breaker=breaker
+            )
+            worker_factory = build_profiled_worker_factory(
+                db=db,
+                state_machine=sm,
+                llm=deps.llm,
+                runtime=deps.runtime,
+                available_tools=deps.available_tools,
+                artifact_store=store,
+                budget_breaker=breaker,
+                fact_store=fact_store,
+                scope=scope,
+            )
+            runner = CampaignRunner(
+                db=db,
+                strategist=strategist,
+                worker_factory=worker_factory,
+                state_machine=sm,
+                snapshot_builder=SnapshotBuilder(db, fact_store),
+                fact_store=fact_store,
+                budget_breaker=breaker,
+                config=RunnerConfig(
+                    max_planner_cycles=max_cycles,
+                    max_total_steps=max_steps,
+                    max_cost_usd=max_cost,
+                ),
+            )
+            result = await runner.start_campaign(spec)
+            _print_run_summary(out, result)
+            return _result_exit_code(result)
+        finally:
+            if deps is not None and deps.cleanup is not None:
+                await deps.cleanup()
+            db.close()
+
+    return asyncio.run(_execute())
+
+
+def handle_campaign_resume(
+    args: argparse.Namespace,
+    *,
+    console: Optional[Console] = None,
+    deps_factory: Optional[DepsFactory] = None,
+) -> int:
+    """Execute ``pentestagent campaign resume <campaign_id>``."""
+    out = console if console is not None else Console()
+    use_docker, unsafe_local, flags_ok = _resolve_runtime_flags(args, out)
+    if not flags_ok:
+        return EXIT_INVALID_ARGS
+
+    campaign_id = str(getattr(args, "campaign_id", "") or "").strip()
+    if not campaign_id:
+        out.print("[red]Error: campaign_id is required.[/red]")
+        return EXIT_INVALID_ARGS
+
+    max_cycles = _validate_positive_int(getattr(args, "max_planner_cycles", 20))
+    if max_cycles is None:
+        out.print("[red]Error: --max-planner-cycles must be a positive integer.[/red]")
+        return EXIT_INVALID_ARGS
+
+    model = str(getattr(args, "model", None) or DEFAULT_MODEL or "")
+    if not model and deps_factory is None:
+        out.print("[red]Error: No model configured. Pass --model or set PENTESTAGENT_MODEL.[/red]")
+        return EXIT_INVALID_ARGS
+
+    db_path = _resolve_db_path(args)
+    if not db_path.exists():
+        out.print(f"[red]Error: Campaign not found: {_safe_text(campaign_id)}[/red]")
+        return EXIT_INVALID_ARGS
+
+    workspace_dir = _resolve_workspace_dir(args, db_path)
+    pricing_file = getattr(args, "pricing_file", None)
+    no_mcp = bool(getattr(args, "no_mcp", False))
+
+    async def _execute() -> int:
+        set_facts_db_path(db_path)
+        db = OrchestratorDB(db_path)
+        fact_store = FactStore(db_path)
+        deps: Optional[CampaignRuntimeDeps] = None
+        try:
+            campaign = db.get_campaign(campaign_id)
+            if campaign is None:
+                out.print(f"[red]Error: Campaign not found: {_safe_text(campaign_id)}[/red]")
+                return EXIT_INVALID_ARGS
+
+            remaining_cost = max(0.0, campaign.max_cost_usd - campaign.cost_used_usd)
+            remaining_steps = max(0, campaign.max_steps - campaign.steps_used)
+            breaker = _build_breaker(
+                max_cost_usd=max(remaining_cost, 1e-9),
+                max_steps=max(remaining_steps, 1),
+                pricing_file=pricing_file,
+            )
+            factory = deps_factory or _build_default_runtime_deps
+            deps = await factory(
+                model=model or "test-model",
+                use_docker=use_docker,
+                unsafe_local=unsafe_local,
+                no_mcp=no_mcp,
+                budget_breaker=breaker,
+            )
+            store = ArtifactStore(db, workspace_dir)
+            sm = TaskStateMachine(db)
+            strategist = Strategist(
+                db=db, llm=deps.llm, state_machine=sm, budget_breaker=breaker
+            )
+            worker_factory = build_profiled_worker_factory(
+                db=db,
+                state_machine=sm,
+                llm=deps.llm,
+                runtime=deps.runtime,
+                available_tools=deps.available_tools,
+                artifact_store=store,
+                budget_breaker=breaker,
+                fact_store=fact_store,
+                scope=campaign.target_scope,
+            )
+            runner = CampaignRunner(
+                db=db,
+                strategist=strategist,
+                worker_factory=worker_factory,
+                state_machine=sm,
+                snapshot_builder=SnapshotBuilder(db, fact_store),
+                fact_store=fact_store,
+                budget_breaker=breaker,
+                config=RunnerConfig(
+                    max_planner_cycles=max_cycles,
+                    max_total_steps=campaign.max_steps,
+                    max_cost_usd=campaign.max_cost_usd,
+                ),
+            )
+            result = await runner.resume_campaign(campaign_id)
+            _print_run_summary(out, result)
+            return _result_exit_code(result)
+        finally:
+            if deps is not None and deps.cleanup is not None:
+                await deps.cleanup()
+            db.close()
+
+    return asyncio.run(_execute())
+
+
+def handle_campaign_status(
+    args: argparse.Namespace,
+    *,
+    console: Optional[Console] = None,
+) -> int:
+    """Execute read-only ``pentestagent campaign status <campaign_id>``."""
+    out = console if console is not None else Console()
+    campaign_id = str(getattr(args, "campaign_id", "") or "").strip()
+    if not campaign_id:
+        out.print("[red]Error: campaign_id is required.[/red]")
+        return EXIT_INVALID_ARGS
+
+    db_path = _resolve_db_path(args)
+    if not db_path.exists():
+        out.print(f"[red]Error: Campaign not found: {_safe_text(campaign_id)}[/red]")
+        return EXIT_INVALID_ARGS
+
+    db = OrchestratorDB(db_path)
+    try:
+        campaign = db.get_campaign(campaign_id)
+        if campaign is None:
+            out.print(f"[red]Error: Campaign not found: {_safe_text(campaign_id)}[/red]")
+            return EXIT_INVALID_ARGS
+
+        tasks = db.list_tasks(campaign_id, limit=5000)
+        counts = _build_queue_counts(tasks)
+        events = db.list_task_events(campaign_id, limit=500)
+        last_activity = (
+            f"{events[-1].created_at} [{events[-1].event_type}] "
+            f"{_safe_text(events[-1].reason, max_len=140)}"
+            if events
+            else f"{campaign.updated_at} (no task events yet)"
+        )
+
+        meta_table = Table(title=f"Campaign Status: {campaign.id}")
+        meta_table.add_column("Field", style="cyan")
+        meta_table.add_column("Value")
+        meta_table.add_row("Name", _safe_text(campaign.name, max_len=120))
+        meta_table.add_row("Objective", _safe_text(campaign.objective, max_len=160))
+        meta_table.add_row("Status", campaign.status.value)
+        meta_table.add_row("Scope", ", ".join(campaign.target_scope))
+        cost_pct = (
+            min(100.0, (campaign.cost_used_usd / campaign.max_cost_usd) * 100.0)
+            if campaign.max_cost_usd > 0
+            else 0.0
+        )
+        steps_pct = (
+            min(100.0, (campaign.steps_used / campaign.max_steps) * 100.0)
+            if campaign.max_steps > 0
+            else 0.0
+        )
+        meta_table.add_row(
+            "Cost USD",
+            f"${campaign.cost_used_usd:.2f} / ${campaign.max_cost_usd:.2f} ({cost_pct:.1f}%)",
+        )
+        meta_table.add_row(
+            "Steps",
+            f"{campaign.steps_used} / {campaign.max_steps} ({steps_pct:.1f}%)",
+        )
+        meta_table.add_row("Updated At", campaign.updated_at)
+        meta_table.add_row("Last Activity", last_activity)
+        out.print(meta_table)
+
+        queue_table = Table(title="Task Queue Progress")
+        for col in (
+            "pending",
+            "running",
+            "completed",
+            "failed",
+            "stuck",
+            "exhausted",
+            "interrupted",
+            "cancelled",
+            "total",
+        ):
+            queue_table.add_column(col, justify="right")
+        queue_table.add_row(
+            str(counts["pending"]),
+            str(counts["running"]),
+            str(counts["completed"]),
+            str(counts["failed"]),
+            str(counts["stuck"]),
+            str(counts["exhausted"]),
+            str(counts["interrupted"]),
+            str(counts["cancelled"]),
+            str(len(tasks)),
+        )
+        out.print(queue_table)
+        return EXIT_OK
+    finally:
+        db.close()
+
+
+def handle_campaign_inspect(
+    args: argparse.Namespace,
+    *,
+    console: Optional[Console] = None,
+) -> int:
+    """Execute read-only ``pentestagent campaign inspect <campaign_id>``."""
+    out = console if console is not None else Console()
+    campaign_id = str(getattr(args, "campaign_id", "") or "").strip()
+    if not campaign_id:
+        out.print("[red]Error: campaign_id is required.[/red]")
+        return EXIT_INVALID_ARGS
+
+    limit = _validate_positive_int(getattr(args, "limit", 50))
+    if limit is None:
+        out.print("[red]Error: --limit must be a positive integer.[/red]")
+        return EXIT_INVALID_ARGS
+
+    db_path = _resolve_db_path(args)
+    if not db_path.exists():
+        out.print(f"[red]Error: Campaign not found: {_safe_text(campaign_id)}[/red]")
+        return EXIT_INVALID_ARGS
+
+    workspace_dir = _resolve_workspace_dir(args, db_path)
+    task_filter = getattr(args, "task_id", None)
+    show_failures = bool(getattr(args, "failed_attempts", False))
+    show_artifacts = bool(getattr(args, "artifacts", False))
+
+    db = OrchestratorDB(db_path)
+    try:
+        campaign = db.get_campaign(campaign_id)
+        if campaign is None:
+            out.print(f"[red]Error: Campaign not found: {_safe_text(campaign_id)}[/red]")
+            return EXIT_INVALID_ARGS
+
+        tasks = db.list_tasks(campaign_id, limit=min(limit, 5000))
+        if task_filter:
+            tasks = [t for t in tasks if t.id == task_filter]
+
+        task_table = Table(title=f"Tasks: {campaign.id}")
+        task_table.add_column("ID", style="cyan")
+        task_table.add_column("Phase")
+        task_table.add_column("Profile")
+        task_table.add_column("Host")
+        task_table.add_column("Status")
+        task_table.add_column("Prio", justify="right")
+        task_table.add_column("Attempts", justify="right")
+        task_table.add_column("Steps", justify="right")
+        task_table.add_column("Cost", justify="right")
+        task_table.add_column("Summary")
+
+        for task in tasks:
+            task_table.add_row(
+                task.id,
+                task.phase.value,
+                task.tool_profile,
+                _safe_text(task.host, max_len=64),
+                task.status.value,
+                str(task.priority),
+                f"{task.attempts}/{task.max_attempts}",
+                f"{task.steps_used}/{task.max_steps}",
+                f"${task.cost_used_usd:.2f}/${task.max_cost_usd:.2f}",
+                _safe_text(task.result_summary or task.objective, max_len=80),
+            )
+        out.print(task_table)
+
+        if show_failures:
+            failures = db.list_failed_attempts(
+                campaign_id, task_id=task_filter, limit=limit
+            )
+            fail_table = Table(title=f"Failed Attempts (Negative Memory): {campaign.id}")
+            fail_table.add_column("Host")
+            fail_table.add_column("Service")
+            fail_table.add_column("Technique")
+            fail_table.add_column("Reason")
+            fail_table.add_column("Artifact")
+            for fa in failures:
+                fail_table.add_row(
+                    _safe_text(fa.host, max_len=64),
+                    _safe_text(fa.service, max_len=40),
+                    _safe_text(fa.technique, max_len=60),
+                    _safe_text(fa.reason, max_len=120),
+                    fa.evidence_artifact_id or "-",
+                )
+            out.print(fail_table)
+
+        if show_artifacts:
+            artifacts = db.list_artifacts(
+                campaign_id, task_id=task_filter, limit=limit
+            )
+            art_table = Table(title=f"Artifacts: {campaign.id}")
+            art_table.add_column("ID", style="cyan")
+            art_table.add_column("Task")
+            art_table.add_column("Step", justify="right")
+            art_table.add_column("Tool")
+            art_table.add_column("Exit", justify="right")
+            art_table.add_column("Bytes", justify="right")
+            art_table.add_column("Lines", justify="right")
+            art_table.add_column("Path")
+            art_table.add_column("SHA256")
+            for art in artifacts:
+                rel_path = _safe_artifact_display_path(
+                    art.file_path,
+                    workspace_dir=workspace_dir,
+                    campaign_id=campaign.id,
+                )
+                art_table.add_row(
+                    art.id,
+                    art.task_id,
+                    str(art.step_number),
+                    _safe_text(art.tool_name, max_len=40),
+                    str(art.exit_code),
+                    str(art.byte_size),
+                    str(art.line_count),
+                    rel_path,
+                    art.sha256[:12],
+                )
+            out.print(art_table)
+
+        return EXIT_OK
+    finally:
+        db.close()
+
+
+def handle_campaign_command(
+    args: argparse.Namespace,
+    *,
+    console: Optional[Console] = None,
+    deps_factory: Optional[DepsFactory] = None,
+) -> int:
+    """Dispatch ``pentestagent campaign <subcommand>``."""
+    out = console if console is not None else Console()
+    sub = getattr(args, "campaign_command", None)
+    if sub == "run":
+        return handle_campaign_run(args, console=out, deps_factory=deps_factory)
+    if sub == "resume":
+        return handle_campaign_resume(args, console=out, deps_factory=deps_factory)
+    if sub == "status":
+        return handle_campaign_status(args, console=out)
+    if sub == "inspect":
+        return handle_campaign_inspect(args, console=out)
+    out.print("[yellow]Use 'pentestagent campaign --help' for available commands.[/yellow]")
+    return EXIT_INVALID_ARGS
+
+
+__all__ = [
+    "CampaignRuntimeDeps",
+    "EXIT_FAILED",
+    "EXIT_INTERRUPTED",
+    "EXIT_INVALID_ARGS",
+    "EXIT_OK",
+    "handle_campaign_command",
+    "handle_campaign_inspect",
+    "handle_campaign_resume",
+    "handle_campaign_run",
+    "handle_campaign_status",
+    "register_campaign_subparser",
+]

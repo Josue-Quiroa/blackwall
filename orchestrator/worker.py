@@ -12,9 +12,9 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from pydantic import ValidationError
 
@@ -42,8 +42,12 @@ from .contracts import (
     WorkerStatus,
 )
 from .db import OrchestratorDB
+from .profiles import resolve_profile_tools
 from .state_machine import TaskNotFoundError, TaskStateMachine
 from .stuck_breaker import StuckAction, StuckBreaker, StuckBreakerConfig
+
+if TYPE_CHECKING:
+    from .tui_state import CampaignEvent
 
 logger = logging.getLogger(__name__)
 
@@ -102,9 +106,12 @@ class WorkerConfig:
     tool_timeout_sec: int = 120
     closing_max_tokens: int = 600
     include_artifact_tools: bool = True
+    enforce_tool_profile: bool = False
     stuck_config: Optional[StuckBreakerConfig] = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.enforce_tool_profile, bool):
+            raise ValueError("enforce_tool_profile must be a boolean")
         if (
             isinstance(self.max_initial_context_tokens, bool)
             or not isinstance(self.max_initial_context_tokens, int)
@@ -344,6 +351,7 @@ class EphemeralWorker:
         fact_store: Optional[FactStore] = None,
         scope: Optional[Sequence[str]] = None,
         config: Optional[WorkerConfig] = None,
+        on_event: Optional[Callable[[CampaignEvent], None]] = None,
     ) -> None:
         self.db = db
         self.state_machine = state_machine
@@ -356,6 +364,46 @@ class EphemeralWorker:
         self.fact_store = fact_store
         self.scope = list(scope) if scope is not None else None
         self.config = config if config is not None else WorkerConfig()
+        self.on_event = on_event
+
+    def _emit_event(
+        self,
+        *,
+        event_type: Any,
+        task: TaskRecord,
+        task_steps: int,
+        task_cost_usd: float,
+        message: str = "",
+        campaign_status: Optional[str] = None,
+    ) -> None:
+        if self.on_event is None:
+            return
+        from .tui_state import CampaignEvent
+
+        camp = self.db.get_campaign(task.campaign_id)
+        event = CampaignEvent(
+            event_type=event_type,
+            campaign_id=task.campaign_id,
+            campaign_status=campaign_status or (camp.status.value if camp else None),
+            task_id=task.id,
+            phase=task.phase.value,
+            tool_profile=task.tool_profile,
+            attempts=task.attempts,
+            max_attempts=task.max_attempts,
+            task_steps=task_steps,
+            task_max_steps=task.max_steps,
+            task_cost_usd=task_cost_usd,
+            task_max_cost_usd=task.max_cost_usd,
+            campaign_steps=camp.steps_used if camp else None,
+            campaign_max_steps=camp.max_steps if camp else None,
+            campaign_cost_usd=camp.cost_used_usd if camp else None,
+            campaign_max_cost_usd=camp.max_cost_usd if camp else None,
+            message=message,
+        )
+        try:
+            self.on_event(event)
+        except Exception as exc:
+            logger.warning("Worker on_event callback failed: %s", exc)
 
     def _resolve_middleware(
         self,
@@ -687,6 +735,21 @@ class EphemeralWorker:
                 }
             ),
         )
+        from .tui_state import CampaignEventType
+
+        if updated.status is TaskStatus.STUCK:
+            ui_type = CampaignEventType.TASK_STUCK
+        elif updated.status is TaskStatus.EXHAUSTED:
+            ui_type = CampaignEventType.TASK_EXHAUSTED
+        else:
+            ui_type = CampaignEventType.TASK_FINISHED
+        self._emit_event(
+            event_type=ui_type,
+            task=updated,
+            task_steps=run_steps,
+            task_cost_usd=updated.cost_used_usd,
+            message=safe_reason,
+        )
         return updated
 
     def _handle_global_budget_exceeded(
@@ -749,6 +812,16 @@ class EphemeralWorker:
                 }
             ),
         )
+        from .tui_state import CampaignEventType
+
+        self._emit_event(
+            event_type=CampaignEventType.BUDGET_EXCEEDED,
+            task=updated,
+            task_steps=run_steps,
+            task_cost_usd=updated.cost_used_usd,
+            message=safe_reason,
+            campaign_status="budget_exceeded",
+        )
         return WorkerBudgetExceededError(
             base_exc,
             task_id=task.id,
@@ -769,6 +842,25 @@ class EphemeralWorker:
         fresh = self.db.get_task(task.id)
         if fresh is None:
             raise TaskNotFoundError(f"Task not found: {task.id!r}")
+
+        # Fail-closed profile enforcement BEFORE consuming an attempt or calling the LLM.
+        artifact_tools: list[Tool] = (
+            create_artifact_tools(active_middleware.store, campaign_id=fresh.campaign_id)
+            if self.config.include_artifact_tools
+            else []
+        )
+        if self.config.enforce_tool_profile:
+            resolved_profile = resolve_profile_tools(
+                fresh.tool_profile,
+                self.tools,
+                artifact_tools=artifact_tools,
+            )
+            tool_map: dict[str, Tool] = {t.name: t for t in resolved_profile.tools}
+        else:
+            tool_map = {t.name: t for t in self.tools if t.enabled}
+            for art_tool in artifact_tools:
+                tool_map.setdefault(art_tool.name, art_tool)
+        active_tools = list(tool_map.values())
 
         global_breaker = self._resolve_budget_breaker()
         model_name = str(getattr(self.llm, "model", "") or "unknown")
@@ -819,15 +911,7 @@ class EphemeralWorker:
         )
         messages: list[dict[str, Any]] = [{"role": "user", "content": initial_prompt}]
 
-        # Build isolated tool map (never mutating global tool registry).
-        tool_map: dict[str, Tool] = {t.name: t for t in self.tools if t.enabled}
-        if self.config.include_artifact_tools:
-            for art_tool in create_artifact_tools(
-                active_middleware.store, campaign_id=running_task.campaign_id
-            ):
-                tool_map.setdefault(art_tool.name, art_tool)
-        active_tools = list(tool_map.values())
-
+        # Build isolated tool map (already resolved fail-closed when enforce_tool_profile=True).
         executor = ToolExecutor(
             runtime=self.runtime,
             timeout=self.config.tool_timeout_sec,
@@ -849,6 +933,16 @@ class EphemeralWorker:
         run_steps = 0
         run_cost_usd = 0.0
         step_trace: list[_StepTraceEntry] = []
+
+        from .tui_state import CampaignEventType
+
+        self._emit_event(
+            event_type=CampaignEventType.TASK_DISPATCHED,
+            task=running_task,
+            task_steps=0,
+            task_cost_usd=initial_task_cost,
+            message=f"Worker started ({running_task.phase.value}/{running_task.tool_profile})",
+        )
 
         forced_status: Optional[WorkerStatus] = None
         stop_reason = ""
@@ -930,6 +1024,15 @@ class EphemeralWorker:
 
             run_steps += 1
             run_cost_usd += call_cost
+            from .tui_state import CampaignEventType
+
+            self._emit_event(
+                event_type=CampaignEventType.WORKER_STEP,
+                task=running_task,
+                task_steps=run_steps,
+                task_cost_usd=initial_task_cost + run_cost_usd,
+                message=f"Step {run_steps}/{running_task.max_steps}",
+            )
 
             raw_calls = getattr(response, "tool_calls", None) or []
             content_text = str(getattr(response, "content", None) or "")

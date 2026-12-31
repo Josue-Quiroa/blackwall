@@ -139,7 +139,7 @@ def normalize_args(arguments: Any) -> Any:
             (_normalize_string(str(k)), normalize_args(v))
             for k, v in arguments.items()
         ]
-        items.sort(key=lambda pair: pair[0])
+        items.sort(key=lambda pair: (pair[0], _canonical_json(pair[1])))
         return dict(items)
     if isinstance(arguments, (list, tuple)):
         return [normalize_args(item) for item in arguments]

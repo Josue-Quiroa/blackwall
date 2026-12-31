@@ -49,7 +49,7 @@ _STRATEGIST_SYSTEM_PROMPT = (
     '    {\n'
     '      "host": "<host>",\n'
     '      "phase": "recon"|"enum"|"web"|"ad"|"exploit"|"privesc"|"lateral"|"verify",\n'
-    '      "tool_profile": "<profile>",\n'
+    '      "tool_profile": "recon"|"enum"|"web"|"ad"|"exploit"|"privesc"|"lateral"|"verify",\n'
     '      "objective": "<single bounded objective>",\n'
     '      "acceptance_criteria": ["<verifiable criterion>"],\n'
     '      "depends_on": [],\n'
