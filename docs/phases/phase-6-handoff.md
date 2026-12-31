@@ -1,9 +1,9 @@
 # Phase 6 Handoff — Metrics, Benchmarks, Stress Test & Lab Validation
 
-- **Branch:** `feat/orch-phase6-validation` (branched from `feat/orch-phase5-profiles-ui` commit `2328496`)
+- **Branch:** `feat/orch-phase6-validation` (commit `89fc4ec`, fast-forwarded into `main` and pushed to `origin/main` and `private/main`)
 - **Date:** 2026-12-31
 - **Environment:** Native Windows 10/11 (PowerShell 5.1, Python 3.12.10 in `.venv\Scripts\`, no WSL)
-- **Scope:** Implemented read-only benchmark analyzer (`orchestrator/metrics.py`), backward-compatible `task_events` telemetry (`worker.py`, `strategist.py`, `runner.py`), `pentestagent campaign report <campaign_id>` CLI command (`campaign_cli.py`), public package exports (`__init__.py`), unit/integration/CLI metrics tests (`tests/orchestrator/test_metrics.py`), offline 442-step stress test (`tests/orchestrator/test_stress_orchestrator.py`), operational lab validation guide (`docs/orchestrator-lab-validation.md`), and this final handoff document. **Zero edits** to `orchestrator/db.py`, `orchestrator/contracts.py`, or any file under `pentestagent/`. No commit or merge has been made yet.
+- **Scope:** Implemented read-only benchmark analyzer (`orchestrator/metrics.py`), backward-compatible `task_events` telemetry (`worker.py`, `strategist.py`, `runner.py`), `pentestagent campaign report <campaign_id>` CLI command (`campaign_cli.py`), public package exports (`__init__.py`), unit/integration/CLI metrics tests (`tests/orchestrator/test_metrics.py`), offline 442-step stress test (`tests/orchestrator/test_stress_orchestrator.py`), operational lab validation guide (`docs/orchestrator-lab-validation.md`), and this final handoff document. **Zero edits** to `orchestrator/db.py`, `orchestrator/contracts.py`, or any file under `pentestagent/`.
 
 ## 1. Consolidation Across All 6 Phases
 
@@ -14,7 +14,7 @@
 | **Phase 3** | `feat/orch-phase3-worker` (`0b84fc6`) | Deterministic loop/stagnation detector (`stuck_breaker.py`) and isolated single-task worker (`worker.py`). |
 | **Phase 4** | `feat/orch-phase4-strategist` (`153de1e`) | Offline token-bounded `SnapshotBuilder` (`snapshot.py`), tool-less JSON `Strategist` (`strategist.py`), cold-resumable `CampaignRunner` (`runner.py`). |
 | **Phase 5** | `feat/orch-phase5-profiles-ui` (`2328496`) | 8 canonical fail-closed tool profiles (`profiles.py`), `campaign run|resume|status|inspect` CLI (`campaign_cli.py`), decoupled TUI event state (`tui_state.py`). |
-| **Phase 6** | `feat/orch-phase6-validation` *(uncommitted)* | Read-only `CampaignMetricsAnalyzer` & Pydantic report (`metrics.py`), backward-compatible `task_events` telemetry, `campaign report`, 442-step stress test, `docs/orchestrator-lab-validation.md`. |
+| **Phase 6** | `feat/orch-phase6-validation` (`89fc4ec`, merged to `main`) | Read-only `CampaignMetricsAnalyzer` & Pydantic report (`metrics.py`), backward-compatible `task_events` telemetry, `campaign report`, 442-step stress test, `docs/orchestrator-lab-validation.md`. |
 
 ## 2. Files Created / Modified in Phase 6
 

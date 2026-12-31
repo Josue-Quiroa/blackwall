@@ -14,6 +14,7 @@ Blackwall layers fail-closed runtime isolation, scope enforcement, PAYG budget c
 | **Agent** | `pentestagent run` / TUI `/agent <task>` | `BaseAgent` (`pa_agent`) | Autonomous loop counting 1 iteration per real LLM turn up to `--max-loops` (default `30`) |
 | **Crew** | `pentestagent run --mode crew` / TUI `/crew <task>` / `thp3_*` playbooks | `CrewOrchestrator` + `WorkerPool` | Multi-agent orchestration with full `scope` prompt injection, `ContextVar`-isolated worker plans, live worker telemetry, `FactStore`-grounded synthesis, and `ShadowGraph` context |
 | **Interact** | TUI `/interact <task>` | `PentestAgentAgent` | Guided interactive session with streaming output |
+| **Campaign** | `pentestagent campaign run\|resume\|status\|inspect\|report` / TUI `/campaign` | `CampaignRunner` + `Strategist` + `EphemeralWorker` | Cold-resumable multi-phase DAG orchestration backed by SQLite WAL Blackboard, bounded snapshots, artifact offloading, and benchmark metrics |
 | **MCP Server** | `pentestagent mcp_server` | `MCPRouter` + `mcp_tool_registry` | Exposes PentestAgent tools over `stdio` (default) or loopback `sse` |
 
 ---
@@ -59,9 +60,30 @@ Only strictly local session tools bypass `enforce_scope()`. No shell, browser, n
 
 ```python
 EXEMPT_LOCAL_TOOLS: frozenset[str] = frozenset(
-    {"finish", "notes", "record_fact", "query_facts"}
+    {
+        "finish",
+        "notes",
+        "record_fact",
+        "query_facts",
+        "grep_artifact",
+        "read_artifact_lines",
+    }
 )
 ```
+
+---
+
+## Multi-Phase Campaign Orchestrator (`orchestrator/`)
+
+The `orchestrator/` package implements a cold-resumable, fail-closed multi-phase execution engine that coexists non-destructively with `FactStore` and leaves legacy single-agent/Crew commands unchanged:
+
+- **Blackboard SQLite WAL (`orchestrator/db.py`, `SCHEMA_VERSION = 1`):** Tracks migrations in `orchestrator_schema_migrations` (never modifying `schema_meta` or `FactStore` tables) across 5 tables: `campaigns`, `tasks`, `artifacts`, `failed_attempts`, and `task_events`. Uses `PRAGMA busy_timeout=5000`, `journal_mode=WAL`, `foreign_keys=ON`, `BEGIN IMMEDIATE`, and `PRAGMA wal_checkpoint(TRUNCATE)` on `close()` for clean Windows teardown.
+- **Strict Contracts & Iterative State Machine (`contracts.py`, `state_machine.py`):** Pydantic v2 `OrchestratorModel` (`extra="forbid"`, `strict=True`, `frozen=True`, `allow_inf_nan=False`), non-recursive 3-color DFS `validate_dag()`, auto-exhaustion when `attempts >= max_attempts`, and idempotent `reconcile_interrupted_tasks()` for crash recovery.
+- **Artifact Offloading & Excavation (`artifacts.py`):** `ArtifactMiddleware` writes sanitized/redacted oversized outputs (`> 3,500` chars or `> 80` lines) atomically to `<workspace>/campaigns/<campaign_id>/artifacts/<task_id>/`, returning bounded head/tail previews. Workers excavate via isolated, path-confined `grep_artifact` and `read_artifact_lines` tools (exempt from recursive offload and scope checks).
+- **Loop Detection & Ephemeral Workers (`stuck_breaker.py`, `worker.py`):** `StuckBreaker` tracks normalized call/error signatures and evidence progress (`WARN`, `NUDGE_PIVOT`, `ABORT_STUCK`). `EphemeralWorker` runs each task with clean LLM history, `<= 1,500`-token initial context, dual budget enforcement (global `BudgetCircuitBreaker` + local task caps), and cheap closing synthesis with deterministic fallback.
+- **Bounded Planner & Campaign Loop (`snapshot.py`, `strategist.py`, `runner.py`):** `SnapshotBuilder` is 100% offline/pure-Python (`<= 2,500` Strategist / `<= 1,500` Worker tokens) prioritizing confirmed facts and negative memory (`failed_attempts`). `Strategist` is tool-less JSON with bounded self-repair and atomic `BEGIN IMMEDIATE` DAG mutations. `CampaignRunner` coordinates cold resumption, deadlock brakes, and `KeyboardInterrupt` pause.
+- **Fail-Closed Tool Profiles & UI (`profiles.py`, `campaign_cli.py`, `tui_state.py`):** Maps the 8 canonical phases (`recon`, `enum`, `web`, `ad`, `exploit`, `privesc`, `lateral`, `verify`) to explicit allowlists (unknown profiles raise `UnknownToolProfileError`), cleanly degrades optional `ad-guardian` MCP tools when disconnected, and emits decoupled `CampaignEvent` updates for Rich/TUI rendering.
+- **Read-Only Benchmark Telemetry (`metrics.py`):** `worker.py`, `strategist.py`, and `runner.py` record backward-compatible `llm_call`, `tool_executed`, `artifact_offloaded`, and `artifact_excavated` events into `task_events`. `CampaignMetricsAnalyzer` opens SQLite strictly read-only (`?mode=ro`, `PRAGMA query_only=ON`, bypassing the 500-row CRUD cap) to compute linear-interpolation `p95` tokens, task outcome rates, cross-task `repeated_vector_rate`, artifact savings/excavations, cold-resume integrity, and per-role/phase costs.
 
 ---
 
@@ -182,6 +204,22 @@ pentestagent/
 mcp_servers/
 ├── __init__.py
 └── ad_guardian_mcp.py       # Read-only AD-Guardian STDIO JSON-RPC 2.0 server
+
+orchestrator/
+├── __init__.py              # Public re-exports across Phases 1-6
+├── contracts.py             # Strict immutable Pydantic v2 contracts & enums
+├── db.py                    # SQLite WAL Blackboard (SCHEMA_VERSION = 1)
+├── state_machine.py         # Iterative DAG check, transition matrix, crash recovery
+├── artifacts.py             # ArtifactMiddleware, ArtifactStore, grep/read tools
+├── stuck_breaker.py         # Deterministic call/error normalizers & loop breaker
+├── worker.py                # Isolated EphemeralWorker & dual budget guards
+├── snapshot.py              # Offline deterministic token-bounded SnapshotBuilder
+├── strategist.py            # Tool-less JSON Strategist & atomic DAG persistence
+├── runner.py                # Cold-resumable CampaignRunner & event emission
+├── profiles.py              # 8 fail-closed tool profiles & worker factory
+├── campaign_cli.py          # campaign run/resume/status/inspect/report CLI
+├── tui_state.py             # Decoupled CampaignUIState & Rich renderers
+└── metrics.py               # Read-only CampaignMetricsAnalyzer & md/json exporters
 ```
 
 </details>
