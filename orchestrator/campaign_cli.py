@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import re
+import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -30,10 +31,11 @@ from pentestagent.workspaces.validation import (
 from .artifacts import ArtifactStore
 from .contracts import CampaignSpec, CampaignStatus, TaskRecord, TaskStatus
 from .db import OrchestratorDB
+from .metrics import CampaignMetricsAnalyzer
 from .profiles import build_profiled_worker_factory
 from .runner import CampaignRunner, CampaignRunResult, RunnerConfig
 from .snapshot import SnapshotBuilder
-from .state_machine import TaskStateMachine
+from .state_machine import CampaignNotFoundError, TaskStateMachine
 from .strategist import Strategist
 
 EXIT_OK = 0
@@ -474,6 +476,34 @@ def register_campaign_subparser(subparsers: Any) -> argparse.ArgumentParser:
         default=None,
         dest="workspace_dir",
         help="Artifact workspace directory for relative path rendering",
+    )
+
+    # campaign report
+    rep_p = camp_sub.add_parser(
+        "report", help="Export read-only benchmark metrics report (md or json)"
+    )
+    rep_p.add_argument("campaign_id", help="Campaign ID to analyze")
+    rep_p.add_argument(
+        "--format",
+        "-f",
+        choices=["md", "json"],
+        default="md",
+        dest="report_format",
+        help="Report output format: md (default) or json",
+    )
+    rep_p.add_argument(
+        "--output",
+        "-o",
+        default=None,
+        dest="output_path",
+        help="Optional UTF-8 file path to write the rendered report",
+    )
+    rep_p.add_argument(
+        "--db",
+        "--facts-db",
+        default=None,
+        dest="db_path",
+        help="SQLite database path (defaults to shared FactStore DB)",
     )
 
     return campaign_parser
@@ -933,6 +963,61 @@ def handle_campaign_inspect(
         db.close()
 
 
+def handle_campaign_report(
+    args: argparse.Namespace,
+    *,
+    console: Optional[Console] = None,
+) -> int:
+    """Execute read-only ``pentestagent campaign report <campaign_id>``."""
+    err_out = console if console is not None else Console()
+    campaign_id = str(getattr(args, "campaign_id", "") or "").strip()
+    if not campaign_id:
+        err_out.print("[red]Error: campaign_id is required.[/red]")
+        return EXIT_INVALID_ARGS
+
+    report_format = str(getattr(args, "report_format", "md") or "md").lower()
+    if report_format not in ("md", "json"):
+        err_out.print("[red]Error: --format must be 'md' or 'json'.[/red]")
+        return EXIT_INVALID_ARGS
+
+    db_path = _resolve_db_path(args)
+    if not db_path.exists():
+        err_out.print(f"[red]Error: Campaign not found: {_safe_text(campaign_id)}[/red]")
+        return EXIT_INVALID_ARGS
+
+    analyzer = CampaignMetricsAnalyzer(db_path)
+    try:
+        report = analyzer.analyze(campaign_id)
+    except CampaignNotFoundError:
+        err_out.print(f"[red]Error: Campaign not found: {_safe_text(campaign_id)}[/red]")
+        return EXIT_INVALID_ARGS
+
+    rendered = (
+        analyzer.to_json(report)
+        if report_format == "json"
+        else analyzer.to_markdown(report)
+    )
+
+    output_path_raw = getattr(args, "output_path", None)
+    if output_path_raw:
+        out_path = Path(str(output_path_raw))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+        err_out.print(
+            f"Report saved to {_safe_text(str(out_path), max_len=240)} ({report_format})."
+        )
+        return EXIT_OK
+
+    if console is None:
+        # Emit raw UTF-8 text without Rich ANSI codes or line wrapping so
+        # `pentestagent campaign report <id> --format json | ConvertFrom-Json`
+        # always parses cleanly in PowerShell.
+        sys.stdout.write(rendered if rendered.endswith("\n") else rendered + "\n")
+    else:
+        console.print(rendered, markup=False, highlight=False, soft_wrap=True)
+    return EXIT_OK
+
+
 def handle_campaign_command(
     args: argparse.Namespace,
     *,
@@ -950,6 +1035,8 @@ def handle_campaign_command(
         return handle_campaign_status(args, console=out)
     if sub == "inspect":
         return handle_campaign_inspect(args, console=out)
+    if sub == "report":
+        return handle_campaign_report(args, console=console)
     out.print("[yellow]Use 'pentestagent campaign --help' for available commands.[/yellow]")
     return EXIT_INVALID_ARGS
 
@@ -962,6 +1049,7 @@ __all__ = [
     "EXIT_OK",
     "handle_campaign_command",
     "handle_campaign_inspect",
+    "handle_campaign_report",
     "handle_campaign_resume",
     "handle_campaign_run",
     "handle_campaign_status",

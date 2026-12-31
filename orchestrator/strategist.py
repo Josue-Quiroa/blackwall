@@ -22,6 +22,7 @@ from pentestagent.store.sqlite_store import redact_secrets_in_text
 
 from .contracts import StrategistDecision, TaskRecord, TaskStatus
 from .db import OrchestratorDB
+from .snapshot import estimate_tokens
 from .state_machine import (
     TERMINAL_STATUSES,
     CampaignNotFoundError,
@@ -70,6 +71,39 @@ class StrategistError(OrchestratorStateError):
     """Base error for Strategist planning failures."""
 
 
+@dataclass(frozen=True)
+class LLMCallTelemetry:
+    """Immutable per-call token and cost telemetry recorded into ``task_events``."""
+
+    role: str
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    cost_usd: float
+    attempt: int
+    step_number: Optional[int] = None
+    phase: Optional[str] = None
+    planner_cycle: Optional[int] = None
+    tokens_estimated: bool = False
+
+    def to_payload(self) -> dict[str, Any]:
+        """Serialize telemetry into a JSON-safe ``task_events`` payload dictionary."""
+        return {
+            "role": self.role,
+            "model": self.model,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
+            "cost_usd": self.cost_usd,
+            "attempt": self.attempt,
+            "step_number": self.step_number,
+            "phase": self.phase,
+            "planner_cycle": self.planner_cycle,
+            "tokens_estimated": self.tokens_estimated,
+        }
+
+
 class StrategistSchemaError(StrategistError):
     """Raised fail-closed when Strategist exhausts repair retries for invalid JSON/schema."""
 
@@ -82,6 +116,7 @@ class StrategistSchemaError(StrategistError):
         last_raw_response: str,
         cost_used_usd: float = 0.0,
         llm_calls: int = 0,
+        call_telemetry: Sequence[LLMCallTelemetry] = (),
     ) -> None:
         super().__init__(message)
         self.attempts = attempts
@@ -89,6 +124,7 @@ class StrategistSchemaError(StrategistError):
         self.last_raw_response = last_raw_response
         self.cost_used_usd = cost_used_usd
         self.llm_calls = llm_calls
+        self.call_telemetry: tuple[LLMCallTelemetry, ...] = tuple(call_telemetry)
 
 
 class StrategistOwnershipError(StrategistError):
@@ -104,6 +140,7 @@ class StrategistBudgetExceededError(BudgetExceededError):
         *,
         cost_used_usd: float,
         llm_calls: int,
+        call_telemetry: Sequence[LLMCallTelemetry] = (),
     ) -> None:
         super().__init__(
             limit_type=base_exc.limit_type,
@@ -112,6 +149,7 @@ class StrategistBudgetExceededError(BudgetExceededError):
         )
         self.cost_used_usd = cost_used_usd
         self.llm_calls = llm_calls
+        self.call_telemetry: tuple[LLMCallTelemetry, ...] = tuple(call_telemetry)
 
 
 @dataclass(frozen=True)
@@ -147,6 +185,7 @@ class StrategistOutcome:
     attempts_used: int
     cost_used_usd: float
     llm_calls: int
+    call_telemetry: tuple[LLMCallTelemetry, ...] = ()
 
 
 def _utc_now_iso() -> str:
@@ -154,6 +193,32 @@ def _utc_now_iso() -> str:
 
 
 def _extract_usage_tokens(usage: Any) -> tuple[int, int]:
+    if not isinstance(usage, dict):
+        return 0, 0
+    raw_p = usage.get("prompt_tokens", 0)
+    raw_c = usage.get("completion_tokens", 0)
+    p = int(raw_p) if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool) else 0
+    c = int(raw_c) if isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool) else 0
+    return max(0, p), max(0, c)
+
+
+def _extract_or_estimate_tokens(
+    response: Any,
+    system_prompt: str,
+    messages: Sequence[dict[str, Any]],
+) -> tuple[int, int, bool]:
+    usage = getattr(response, "usage", None)
+    if isinstance(usage, dict):
+        p_tok, c_tok = _extract_usage_tokens(usage)
+        return p_tok, c_tok, False
+    prompt_parts = [system_prompt]
+    for msg in messages:
+        content = msg.get("content")
+        if content:
+            prompt_parts.append(str(content))
+    p_est = estimate_tokens("\n".join(prompt_parts))
+    c_est = estimate_tokens(str(getattr(response, "content", None) or ""))
+    return p_est, c_est, True
     if not isinstance(usage, dict):
         return 0, 0
     raw_p = usage.get("prompt_tokens", 0)
@@ -202,6 +267,7 @@ class Strategist:
         self.state_machine = state_machine if state_machine is not None else TaskStateMachine(db)
         self.budget_breaker = budget_breaker
         self.config = config if config is not None else StrategistConfig()
+        self.last_call_telemetry: tuple[LLMCallTelemetry, ...] = ()
 
     def _resolve_budget_breaker(self) -> Optional[BudgetCircuitBreaker]:
         if self.budget_breaker is not None:
@@ -270,16 +336,20 @@ class Strategist:
         llm_calls = 0
         errors: list[str] = []
         last_raw = ""
+        telemetry: list[LLMCallTelemetry] = []
+        self.last_call_telemetry = ()
 
         for attempt in range(1, max_attempts + 1):
             if breaker is not None:
                 try:
                     breaker.check_before_call(model=model_name)
                 except BudgetExceededError as exc:
+                    self.last_call_telemetry = tuple(telemetry)
                     raise StrategistBudgetExceededError(
                         exc,
                         cost_used_usd=total_cost,
                         llm_calls=llm_calls,
+                        call_telemetry=self.last_call_telemetry,
                     ) from exc
 
             before_snap = breaker.snapshot() if breaker is not None else None
@@ -291,13 +361,19 @@ class Strategist:
                     max_tokens=self.config.max_tokens,
                 )
             except BudgetExceededError as exc:
+                self.last_call_telemetry = tuple(telemetry)
                 raise StrategistBudgetExceededError(
                     exc,
                     cost_used_usd=total_cost,
                     llm_calls=llm_calls,
+                    call_telemetry=self.last_call_telemetry,
                 ) from exc
 
             llm_calls += 1
+            p_tok, c_tok, is_est = _extract_or_estimate_tokens(
+                response, _STRATEGIST_SYSTEM_PROMPT, messages
+            )
+            resp_model = str(getattr(response, "model", None) or model_name)
             try:
                 call_cost = self._account_llm_call(
                     breaker=breaker,
@@ -306,12 +382,27 @@ class Strategist:
                     fallback_model=model_name,
                 )
             except BudgetExceededError as exc:
+                self.last_call_telemetry = tuple(telemetry)
                 raise StrategistBudgetExceededError(
                     exc,
                     cost_used_usd=total_cost,
                     llm_calls=llm_calls,
+                    call_telemetry=self.last_call_telemetry,
                 ) from exc
             total_cost += call_cost
+            telemetry.append(
+                LLMCallTelemetry(
+                    role="strategist",
+                    model=resp_model,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    total_tokens=p_tok + c_tok,
+                    cost_usd=call_cost,
+                    attempt=attempt,
+                    tokens_estimated=is_est,
+                )
+            )
+            self.last_call_telemetry = tuple(telemetry)
 
             raw_content = str(getattr(response, "content", None) or "")
             finish_reason = str(getattr(response, "finish_reason", None) or "")
@@ -351,6 +442,7 @@ class Strategist:
             last_raw_response=last_raw,
             cost_used_usd=total_cost,
             llm_calls=llm_calls,
+            call_telemetry=self.last_call_telemetry,
         )
 
     def apply_decision(
@@ -549,10 +641,12 @@ class Strategist:
             attempts_used=attempts_used,
             cost_used_usd=cost_used_usd,
             llm_calls=llm_calls,
+            call_telemetry=self.last_call_telemetry,
         )
 
 
 __all__ = [
+    "LLMCallTelemetry",
     "Strategist",
     "StrategistBudgetExceededError",
     "StrategistConfig",

@@ -43,8 +43,14 @@ from .contracts import (
 )
 from .db import OrchestratorDB
 from .profiles import resolve_profile_tools
+from .snapshot import estimate_tokens
 from .state_machine import TaskNotFoundError, TaskStateMachine
-from .stuck_breaker import StuckAction, StuckBreaker, StuckBreakerConfig
+from .stuck_breaker import (
+    StuckAction,
+    StuckBreaker,
+    StuckBreakerConfig,
+    normalize_call_signature,
+)
 
 if TYPE_CHECKING:
     from .tui_state import CampaignEvent
@@ -242,6 +248,28 @@ def _extract_usage_tokens(usage: Any) -> tuple[int, int]:
     p = int(raw_p) if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool) else 0
     c = int(raw_c) if isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool) else 0
     return max(0, p), max(0, c)
+
+
+def _extract_or_estimate_tokens(
+    response: Any,
+    system_prompt: str,
+    messages: Sequence[dict[str, Any]],
+) -> tuple[int, int, bool]:
+    usage = getattr(response, "usage", None)
+    if isinstance(usage, dict):
+        p_tok, c_tok = _extract_usage_tokens(usage)
+        return p_tok, c_tok, False
+    prompt_parts = [system_prompt]
+    for msg in messages:
+        content = msg.get("content")
+        if content:
+            prompt_parts.append(str(content))
+        tcs = msg.get("tool_calls")
+        if tcs:
+            prompt_parts.append(json.dumps(tcs, ensure_ascii=False))
+    p_est = estimate_tokens("\n".join(prompt_parts))
+    c_est = estimate_tokens(str(getattr(response, "content", None) or ""))
+    return p_est, c_est, True
 
 
 def _parse_tool_call(call: Any, index: int) -> tuple[str, str, dict[str, Any]]:
@@ -1024,6 +1052,32 @@ class EphemeralWorker:
 
             run_steps += 1
             run_cost_usd += call_cost
+            p_tok, c_tok, is_est = _extract_or_estimate_tokens(
+                response, _WORKER_SYSTEM_PROMPT, messages
+            )
+            resp_model = str(getattr(response, "model", None) or model_name)
+            self.db.append_task_event(
+                running_task.campaign_id,
+                running_task.id,
+                "llm_call",
+                from_status=TaskStatus.RUNNING,
+                to_status=TaskStatus.RUNNING,
+                reason=f"worker_step_{run_steps}",
+                payload=_redact_payload(
+                    {
+                        "role": "worker",
+                        "model": resp_model,
+                        "prompt_tokens": p_tok,
+                        "completion_tokens": c_tok,
+                        "total_tokens": p_tok + c_tok,
+                        "cost_usd": call_cost,
+                        "step_number": run_steps,
+                        "phase": running_task.phase.value,
+                        "attempt": running_task.attempts,
+                        "tokens_estimated": is_est,
+                    }
+                ),
+            )
             from .tui_state import CampaignEventType
 
             self._emit_event(
@@ -1150,6 +1204,65 @@ class EphemeralWorker:
                 technique_str = _redact_clip(
                     json.dumps(arguments, sort_keys=True, ensure_ascii=False), 200
                 )
+                call_sig = normalize_call_signature(tool_name or "unknown", arguments)
+                self.db.append_task_event(
+                    running_task.campaign_id,
+                    running_task.id,
+                    "tool_executed",
+                    from_status=TaskStatus.RUNNING,
+                    to_status=TaskStatus.RUNNING,
+                    reason=_redact_clip(tool_name or "unknown", 100),
+                    payload=_redact_payload(
+                        {
+                            "tool_name": tool_name or "unknown",
+                            "host": running_task.host,
+                            "technique": technique_str,
+                            "call_signature": call_sig,
+                            "exit_code": exit_code,
+                            "step_number": run_steps,
+                            "attempt": running_task.attempts,
+                        }
+                    ),
+                )
+                if proc_res.offloaded and proc_res.artifact is not None:
+                    raw_bytes = proc_res.byte_size
+                    preview_bytes = len(proc_res.text.encode("utf-8", errors="replace"))
+                    self.db.append_task_event(
+                        running_task.campaign_id,
+                        running_task.id,
+                        "artifact_offloaded",
+                        from_status=TaskStatus.RUNNING,
+                        to_status=TaskStatus.RUNNING,
+                        reason=_redact_clip(proc_res.artifact.id, 128),
+                        payload=_redact_payload(
+                            {
+                                "artifact_id": proc_res.artifact.id,
+                                "tool_name": tool_name or "unknown",
+                                "step_number": run_steps,
+                                "raw_bytes": raw_bytes,
+                                "preview_bytes": preview_bytes,
+                                "bytes_saved": max(0, raw_bytes - preview_bytes),
+                                "line_count": proc_res.line_count,
+                            }
+                        ),
+                    )
+                if tool_name in ("grep_artifact", "read_artifact_lines"):
+                    self.db.append_task_event(
+                        running_task.campaign_id,
+                        running_task.id,
+                        "artifact_excavated",
+                        from_status=TaskStatus.RUNNING,
+                        to_status=TaskStatus.RUNNING,
+                        reason=_redact_clip(tool_name, 64),
+                        payload=_redact_payload(
+                            {
+                                "tool_name": tool_name,
+                                "artifact_id": str(arguments.get("artifact_id", ""))[:128],
+                                "step_number": run_steps,
+                                "success": exec_success,
+                            }
+                        ),
+                    )
                 step_trace.append(
                     _StepTraceEntry(
                         step_number=run_steps,
@@ -1261,6 +1374,34 @@ class EphemeralWorker:
                     source="worker_closing",
                 )
                 run_cost_usd += close_cost
+                cp_tok, cc_tok, c_est = _extract_or_estimate_tokens(
+                    close_resp,
+                    _CLOSING_SYSTEM_PROMPT,
+                    [{"role": "user", "content": compact_trace}],
+                )
+                c_model = str(getattr(close_resp, "model", None) or model_name)
+                self.db.append_task_event(
+                    running_task.campaign_id,
+                    running_task.id,
+                    "llm_call",
+                    from_status=TaskStatus.RUNNING,
+                    to_status=TaskStatus.RUNNING,
+                    reason="worker_closing",
+                    payload=_redact_payload(
+                        {
+                            "role": "worker_closing",
+                            "model": c_model,
+                            "prompt_tokens": cp_tok,
+                            "completion_tokens": cc_tok,
+                            "total_tokens": cp_tok + cc_tok,
+                            "cost_usd": close_cost,
+                            "step_number": run_steps,
+                            "phase": running_task.phase.value,
+                            "attempt": running_task.attempts,
+                            "tokens_estimated": c_est,
+                        }
+                    ),
+                )
                 close_content = str(getattr(close_resp, "content", None) or "")
                 result = self._parse_worker_result(
                     task=running_task,

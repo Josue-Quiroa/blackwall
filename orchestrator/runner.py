@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -29,7 +29,12 @@ from .state_machine import (
     OrchestratorStateError,
     TaskStateMachine,
 )
-from .strategist import Strategist, StrategistBudgetExceededError, StrategistSchemaError
+from .strategist import (
+    LLMCallTelemetry,
+    Strategist,
+    StrategistBudgetExceededError,
+    StrategistSchemaError,
+)
 from .worker import EphemeralWorker, WorkerBudgetExceededError
 
 if TYPE_CHECKING:
@@ -233,6 +238,25 @@ class CampaignRunner:
             payload=payload,
         )
 
+    def _record_llm_telemetry(
+        self,
+        campaign_id: str,
+        telemetry: Sequence[LLMCallTelemetry],
+        *,
+        planner_cycle: int,
+        anchor_task_id: Optional[str],
+    ) -> None:
+        for entry in telemetry:
+            payload = entry.to_payload()
+            payload["planner_cycle"] = planner_cycle
+            self._record_campaign_event(
+                campaign_id,
+                "llm_call",
+                reason=f"strategist_cycle_{planner_cycle}",
+                anchor_task_id=anchor_task_id,
+                payload=payload,
+            )
+
     def _safe_wal_checkpoint(self) -> None:
         if not self.db.db_path.exists():
             return
@@ -427,6 +451,12 @@ class CampaignRunner:
                                 delta_steps=exc.llm_calls,
                                 delta_cost_usd=exc.cost_used_usd,
                             )
+                        self._record_llm_telemetry(
+                            campaign_id,
+                            exc.call_telemetry,
+                            planner_cycle=planner_cycles,
+                            anchor_task_id=last_task_id,
+                        )
                         return self._finalize_campaign(
                             campaign_id=campaign_id,
                             status=CampaignStatus.BUDGET_EXCEEDED,
@@ -453,6 +483,12 @@ class CampaignRunner:
                                 delta_steps=exc.llm_calls,
                                 delta_cost_usd=exc.cost_used_usd,
                             )
+                        self._record_llm_telemetry(
+                            campaign_id,
+                            exc.call_telemetry,
+                            planner_cycle=planner_cycles,
+                            anchor_task_id=last_task_id,
+                        )
                         return self._finalize_campaign(
                             campaign_id=campaign_id,
                             status=CampaignStatus.FAILED,
@@ -477,6 +513,17 @@ class CampaignRunner:
                         campaign_id,
                         delta_steps=outcome.llm_calls,
                         delta_cost_usd=outcome.cost_used_usd,
+                    )
+                    anchor_for_telemetry = (
+                        outcome.created_tasks[0].id
+                        if outcome.created_tasks
+                        else last_task_id
+                    )
+                    self._record_llm_telemetry(
+                        campaign_id,
+                        outcome.call_telemetry,
+                        planner_cycle=planner_cycles,
+                        anchor_task_id=anchor_for_telemetry,
                     )
                     if outcome.created_tasks:
                         last_task_id = outcome.created_tasks[-1].id
