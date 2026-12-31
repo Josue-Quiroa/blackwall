@@ -1,4 +1,4 @@
-"""Blackwall orchestrator: contracts, SQLite WAL state, state machine, and artifacts."""
+"""Blackwall orchestrator: contracts, SQLite WAL state, state machine, artifacts, and worker."""
 
 from .artifacts import (
     ArtifactMiddleware,
@@ -44,6 +44,22 @@ from .state_machine import (
     is_valid_transition,
     validate_dag,
 )
+from .stuck_breaker import (
+    StuckAction,
+    StuckBreaker,
+    StuckBreakerConfig,
+    StuckDecision,
+    normalize_args,
+    normalize_call_signature,
+    normalize_error_signature,
+)
+from .worker import (
+    EphemeralWorker,
+    WorkerBudgetExceededError,
+    WorkerConfig,
+    count_tokens,
+    truncate_to_token_budget,
+)
 
 __all__ = [
     "ArtifactMiddleware",
@@ -57,6 +73,7 @@ __all__ = [
     "CampaignStatus",
     "DEFAULT_BUSY_TIMEOUT_MS",
     "DependencyCycleError",
+    "EphemeralWorker",
     "FailedAttemptRecord",
     "InvalidTransitionError",
     "OrchestratorDB",
@@ -66,6 +83,10 @@ __all__ = [
     "SCHEMA_VERSION",
     "StrategistAction",
     "StrategistDecision",
+    "StuckAction",
+    "StuckBreaker",
+    "StuckBreakerConfig",
+    "StuckDecision",
     "TERMINAL_STATUSES",
     "TaskCreateSpec",
     "TaskEventRecord",
@@ -75,15 +96,22 @@ __all__ = [
     "TaskStateMachine",
     "TaskStatus",
     "VALID_TRANSITIONS",
+    "WorkerBudgetExceededError",
+    "WorkerConfig",
     "WorkerResult",
     "WorkerStatus",
     "compute_command_hash",
+    "count_tokens",
     "create_artifact_tools",
     "extract_exit_code",
     "grep_artifact",
     "is_valid_transition",
+    "normalize_args",
+    "normalize_call_signature",
+    "normalize_error_signature",
     "read_artifact_lines",
     "sanitize_filename_segment",
     "sanitize_output_text",
+    "truncate_to_token_budget",
     "validate_dag",
 ]
