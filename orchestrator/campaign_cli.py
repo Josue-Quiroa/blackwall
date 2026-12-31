@@ -36,7 +36,7 @@ from .profiles import build_profiled_worker_factory
 from .runner import CampaignRunner, CampaignRunResult, RunnerConfig
 from .snapshot import SnapshotBuilder
 from .state_machine import CampaignNotFoundError, TaskStateMachine
-from .strategist import Strategist
+from .strategist import Strategist, StrategistConfig
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -606,7 +606,14 @@ def handle_campaign_run(
             store = ArtifactStore(db, workspace_dir)
             sm = TaskStateMachine(db)
             strategist = Strategist(
-                db=db, llm=deps.llm, state_machine=sm, budget_breaker=breaker
+                db=db,
+                llm=deps.llm,
+                state_machine=sm,
+                budget_breaker=breaker,
+                config=StrategistConfig(
+                    repair_state_errors=True,
+                    validate_tool_profiles=True,
+                ),
             )
             worker_factory = build_profiled_worker_factory(
                 db=db,
@@ -709,7 +716,14 @@ def handle_campaign_resume(
             store = ArtifactStore(db, workspace_dir)
             sm = TaskStateMachine(db)
             strategist = Strategist(
-                db=db, llm=deps.llm, state_machine=sm, budget_breaker=breaker
+                db=db,
+                llm=deps.llm,
+                state_machine=sm,
+                budget_breaker=breaker,
+                config=StrategistConfig(
+                    repair_state_errors=True,
+                    validate_tool_profiles=True,
+                ),
             )
             worker_factory = build_profiled_worker_factory(
                 db=db,

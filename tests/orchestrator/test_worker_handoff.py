@@ -1387,3 +1387,16 @@ async def test_worker_empty_response_unknown_tool_running_resume_and_budget_duri
     with pytest.raises(WorkerBudgetExceededError) as exc_info:
         await w_unpriced.run(t_unpriced)
     assert exc_info.value.limit_type == "unpriced_model"
+
+
+def test_worker_system_prompt_documents_shell_free_and_artifact_rules() -> None:
+    from orchestrator.worker import _WORKER_SYSTEM_PROMPT
+
+    assert "NO shell" in _WORKER_SYSTEM_PROMPT
+    assert "argv only" in _WORKER_SYSTEM_PROMPT
+    assert "which a b c" in _WORKER_SYSTEM_PROMPT
+    assert "grep_artifact" in _WORKER_SYSTEM_PROMPT
+    assert "read_artifact_lines" in _WORKER_SYSTEM_PROMPT
+    assert "record_fact" in _WORKER_SYSTEM_PROMPT
+    assert "Negative Memory" in _WORKER_SYSTEM_PROMPT
+

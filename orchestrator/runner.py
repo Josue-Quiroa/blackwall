@@ -498,7 +498,20 @@ class CampaignRunner:
                             tasks_executed=tasks_executed,
                             anchor_task_id=last_task_id,
                         )
-                    except OrchestratorStateError as exc:
+                    except (OrchestratorStateError, UnknownToolProfileError) as exc:
+                        tel = getattr(self.strategist, "last_call_telemetry", ())
+                        if tel:
+                            self.db.record_campaign_usage(
+                                campaign_id,
+                                delta_steps=len(tel),
+                                delta_cost_usd=sum(t.cost_usd for t in tel),
+                            )
+                            self._record_llm_telemetry(
+                                campaign_id,
+                                tel,
+                                planner_cycle=planner_cycles,
+                                anchor_task_id=last_task_id,
+                            )
                         return self._finalize_campaign(
                             campaign_id=campaign_id,
                             status=CampaignStatus.FAILED,

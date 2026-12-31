@@ -22,6 +22,7 @@ from pentestagent.store.sqlite_store import redact_secrets_in_text
 
 from .contracts import StrategistDecision, TaskRecord, TaskStatus
 from .db import OrchestratorDB
+from .profiles import UnknownToolProfileError, get_profile_spec
 from .snapshot import estimate_tokens
 from .state_machine import (
     TERMINAL_STATUSES,
@@ -61,9 +62,15 @@ _STRATEGIST_SYSTEM_PROMPT = (
     '    }\n'
     '  ],\n'
     '  "cancel_task_ids": [],\n'
-    '  "reprioritize": {}  // task_id -> priority 1..100, disjoint from cancel_task_ids\n'
-    '}\n'
-    "Respect Negative Memory (failed_attempts) and pivot away from dead-end vectors."
+    "  \"reprioritize\": {}  // task_id -> priority 1..100, disjoint from cancel_task_ids\n"
+    "}\n"
+    "Rules:\n"
+    "- `depends_on` MUST contain ONLY exact existing `task-...` IDs listed under `## Tasks` in the snapshot. "
+    "NEVER invent placeholder IDs (e.g., `task-new-...`) and NEVER reference another task created in the same `new_tasks` batch; "
+    "leave `depends_on: []` and use `priority` to order tasks within a batch.\n"
+    "- `tool_profile` MUST be one of the 8 exact canonical names: "
+    "recon, enum, web, ad, exploit, privesc, lateral, verify.\n"
+    "- Respect Negative Memory (failed_attempts) and pivot away from dead-end vectors."
 )
 
 
@@ -158,6 +165,8 @@ class StrategistConfig:
 
     max_repair_retries: int = 2
     max_tokens: int = 1200
+    repair_state_errors: bool = False
+    validate_tool_profiles: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -172,6 +181,10 @@ class StrategistConfig:
             or self.max_tokens < 1
         ):
             raise ValueError("max_tokens must be a positive integer")
+        if not isinstance(self.repair_state_errors, bool):
+            raise ValueError("repair_state_errors must be a boolean")
+        if not isinstance(self.validate_tool_profiles, bool):
+            raise ValueError("validate_tool_profiles must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -510,8 +523,12 @@ class Strategist:
                         reason="cannot reprioritize task in terminal status",
                     )
 
-            # 3. Validate new_tasks dependencies and full DAG acyclicity.
+            # 3. Validate new_tasks tool profiles, dependencies, and full DAG acyclicity.
             if specs:
+                if self.config.validate_tool_profiles:
+                    for spec in specs:
+                        get_profile_spec(spec.tool_profile)
+
                 all_campaign_ids = set(existing_by_id.keys()) | batch_id_set
                 external_deps = [
                     dep
@@ -627,19 +644,187 @@ class Strategist:
         new_task_ids: Optional[Sequence[str]] = None,
     ) -> StrategistOutcome:
         """Call the planner LLM, validate strictly, and persist changes atomically."""
-        decision, attempts_used, cost_used_usd, llm_calls = await self.decide(
-            campaign_id, snapshot_text
-        )
-        created, cancelled, reprioritized = self.apply_decision(
-            campaign_id, decision, new_task_ids=new_task_ids
-        )
-        return StrategistOutcome(
-            decision=decision,
-            created_tasks=created,
-            cancelled_task_ids=cancelled,
-            reprioritized_tasks=reprioritized,
-            attempts_used=attempts_used,
-            cost_used_usd=cost_used_usd,
+        if not self.config.repair_state_errors:
+            decision, attempts_used, cost_used_usd, llm_calls = await self.decide(
+                campaign_id, snapshot_text
+            )
+            created, cancelled, reprioritized = self.apply_decision(
+                campaign_id, decision, new_task_ids=new_task_ids
+            )
+            return StrategistOutcome(
+                decision=decision,
+                created_tasks=created,
+                cancelled_task_ids=cancelled,
+                reprioritized_tasks=reprioritized,
+                attempts_used=attempts_used,
+                cost_used_usd=cost_used_usd,
+                llm_calls=llm_calls,
+                call_telemetry=self.last_call_telemetry,
+            )
+
+        clear_memory = getattr(self.llm, "clear_memory", None)
+        if callable(clear_memory):
+            clear_memory()
+
+        breaker = self._resolve_budget_breaker()
+        model_name = str(getattr(self.llm, "model", "") or "unknown")
+        max_attempts = 1 + self.config.max_repair_retries
+
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": (
+                    f"Campaign ID: {campaign_id}\n"
+                    "Blackboard snapshot:\n\n"
+                    f"{snapshot_text}\n\n"
+                    "Return ONLY the StrategistDecision JSON object."
+                ),
+            }
+        ]
+
+        total_cost = 0.0
+        llm_calls = 0
+        errors: list[str] = []
+        last_raw = ""
+        telemetry: list[LLMCallTelemetry] = []
+        self.last_call_telemetry = ()
+        last_state_exc: Optional[Exception] = None
+
+        for attempt in range(1, max_attempts + 1):
+            if breaker is not None:
+                try:
+                    breaker.check_before_call(model=model_name)
+                except BudgetExceededError as exc:
+                    self.last_call_telemetry = tuple(telemetry)
+                    raise StrategistBudgetExceededError(
+                        exc,
+                        cost_used_usd=total_cost,
+                        llm_calls=llm_calls,
+                        call_telemetry=self.last_call_telemetry,
+                    ) from exc
+
+            before_snap = breaker.snapshot() if breaker is not None else None
+            try:
+                response = await self.llm.generate(
+                    system_prompt=_STRATEGIST_SYSTEM_PROMPT,
+                    messages=list(messages),
+                    tools=None,
+                    max_tokens=self.config.max_tokens,
+                )
+            except BudgetExceededError as exc:
+                self.last_call_telemetry = tuple(telemetry)
+                raise StrategistBudgetExceededError(
+                    exc,
+                    cost_used_usd=total_cost,
+                    llm_calls=llm_calls,
+                    call_telemetry=self.last_call_telemetry,
+                ) from exc
+
+            llm_calls += 1
+            p_tok, c_tok, is_est = _extract_or_estimate_tokens(
+                response, _STRATEGIST_SYSTEM_PROMPT, messages
+            )
+            resp_model = str(getattr(response, "model", None) or model_name)
+            try:
+                call_cost = self._account_llm_call(
+                    breaker=breaker,
+                    before_snap=before_snap,
+                    response=response,
+                    fallback_model=model_name,
+                )
+            except BudgetExceededError as exc:
+                self.last_call_telemetry = tuple(telemetry)
+                raise StrategistBudgetExceededError(
+                    exc,
+                    cost_used_usd=total_cost,
+                    llm_calls=llm_calls,
+                    call_telemetry=self.last_call_telemetry,
+                ) from exc
+            total_cost += call_cost
+            telemetry.append(
+                LLMCallTelemetry(
+                    role="strategist",
+                    model=resp_model,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    total_tokens=p_tok + c_tok,
+                    cost_usd=call_cost,
+                    attempt=attempt,
+                    tokens_estimated=is_est,
+                )
+            )
+            self.last_call_telemetry = tuple(telemetry)
+
+            raw_content = str(getattr(response, "content", None) or "")
+            finish_reason = str(getattr(response, "finish_reason", None) or "")
+            last_raw = raw_content
+
+            if finish_reason == "error":
+                error_msg = f"LLM returned error finish_reason: {raw_content[:300]}"
+                last_state_exc = None
+            else:
+                parsed, json_err = _extract_strict_json_object(raw_content)
+                if json_err is not None or parsed is None:
+                    error_msg = json_err or "Invalid JSON response."
+                    last_state_exc = None
+                else:
+                    try:
+                        decision = StrategistDecision.model_validate(parsed)
+                    except ValidationError as exc:
+                        error_msg = f"Schema validation failed: {exc}"
+                        last_state_exc = None
+                    else:
+                        try:
+                            created, cancelled, reprioritized = self.apply_decision(
+                                campaign_id, decision, new_task_ids=new_task_ids
+                            )
+                            return StrategistOutcome(
+                                decision=decision,
+                                created_tasks=created,
+                                cancelled_task_ids=cancelled,
+                                reprioritized_tasks=reprioritized,
+                                attempts_used=attempt,
+                                cost_used_usd=total_cost,
+                                llm_calls=llm_calls,
+                                call_telemetry=self.last_call_telemetry,
+                            )
+                        except (
+                            OrphanDependencyError,
+                            DependencyCycleError,
+                            StrategistOwnershipError,
+                            InvalidTransitionError,
+                            UnknownToolProfileError,
+                        ) as exc:
+                            last_state_exc = exc
+                            error_msg = (
+                                f"Decision rejected against live campaign state: {exc}. "
+                                "Remember: depends_on may ONLY reference exact existing task IDs "
+                                "from `## Tasks` (use [] for new tasks in the same batch), and "
+                                "tool_profile must be one of: recon, enum, web, ad, exploit, privesc, lateral, verify."
+                            )
+
+            errors.append(error_msg)
+            if attempt < max_attempts:
+                messages.append({"role": "assistant", "content": raw_content})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Your previous response was rejected (attempt {attempt}/{max_attempts}). "
+                            f"Exact error:\n{error_msg}\n\n"
+                            "Fix the error and respond with ONLY a valid StrategistDecision JSON object."
+                        ),
+                    }
+                )
+
+        if last_state_exc is not None:
+            raise last_state_exc
+        raise StrategistSchemaError(
+            f"Strategist failed schema validation after {max_attempts} attempts: {errors[-1]}",
+            attempts=max_attempts,
+            errors=errors,
+            last_raw_response=last_raw,
+            cost_used_usd=total_cost,
             llm_calls=llm_calls,
             call_telemetry=self.last_call_telemetry,
         )

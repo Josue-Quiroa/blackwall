@@ -556,3 +556,159 @@ async def test_strategist_edge_cases_config_fences_errors_and_budget_exceptions(
     )
     with pytest.raises(StrategistBudgetExceededError):
         await strat_unpriced.plan_and_apply(created_campaign.id, "SNAP")
+
+
+async def test_strategist_repair_state_errors_recovers_orphan_dep_and_unknown_profile(
+    orch_db: OrchestratorDB,
+    created_campaign: CampaignRecord,
+) -> None:
+    from orchestrator.profiles import UnknownToolProfileError
+
+    # 1. Recover from hallucinated depends_on placeholder IDs on attempt 2.
+    bad_dep_task = _valid_task_dict(phase="enum", depends_on=["task-new-smb-enum"])
+    bad_dep_task["tool_profile"] = "enum"
+    good_task = _valid_task_dict(phase="enum", depends_on=[])
+    good_task["tool_profile"] = "enum"
+
+    llm_dep = _FakePlannerLLM(
+        [
+            _resp(
+                json.dumps(
+                    {
+                        "action": "dispatch",
+                        "rationale": "Try chaining within batch",
+                        "new_tasks": [bad_dep_task],
+                    }
+                )
+            ),
+            _resp(
+                json.dumps(
+                    {
+                        "action": "dispatch",
+                        "rationale": "Fixed depends_on to empty list",
+                        "new_tasks": [good_task],
+                    }
+                )
+            ),
+        ]
+    )
+    strat_dep = Strategist(
+        db=orch_db,
+        llm=llm_dep,
+        config=StrategistConfig(
+            max_repair_retries=2,
+            repair_state_errors=True,
+            validate_tool_profiles=True,
+        ),
+    )
+    outcome_dep = await strat_dep.plan_and_apply(created_campaign.id, "SNAP")
+    assert outcome_dep.attempts_used == 2
+    assert outcome_dep.llm_calls == 2
+    assert len(outcome_dep.created_tasks) == 1
+    assert "task-new-smb-enum" in llm_dep.calls[1]["messages"][-1]["content"]
+
+    # 2. Recover from unknown tool_profile on attempt 2.
+    bad_prof = _valid_task_dict(phase="web", depends_on=[])
+    bad_prof["tool_profile"] = "web_default"
+    good_prof = _valid_task_dict(phase="web", depends_on=[])
+    good_prof["tool_profile"] = "web"
+
+    llm_prof = _FakePlannerLLM(
+        [
+            _resp(
+                json.dumps(
+                    {
+                        "action": "dispatch",
+                        "rationale": "Wrong profile name",
+                        "new_tasks": [bad_prof],
+                    }
+                )
+            ),
+            _resp(
+                json.dumps(
+                    {
+                        "action": "dispatch",
+                        "rationale": "Fixed profile name",
+                        "new_tasks": [good_prof],
+                    }
+                )
+            ),
+        ]
+    )
+    strat_prof = Strategist(
+        db=orch_db,
+        llm=llm_prof,
+        config=StrategistConfig(
+            max_repair_retries=2,
+            repair_state_errors=True,
+            validate_tool_profiles=True,
+        ),
+    )
+    outcome_prof = await strat_prof.plan_and_apply(created_campaign.id, "SNAP")
+    assert outcome_prof.attempts_used == 2
+    assert outcome_prof.created_tasks[0].tool_profile == "web"
+    assert "web_default" in llm_prof.calls[1]["messages"][-1]["content"]
+
+    # 3. Fail closed when state error persists across all retries (zero extra DB rows).
+    before_count = len(orch_db.list_tasks(created_campaign.id))
+    llm_fail = _FakePlannerLLM(
+        [
+            _resp(
+                json.dumps(
+                    {
+                        "action": "dispatch",
+                        "rationale": "Still wrong",
+                        "new_tasks": [bad_dep_task],
+                    }
+                )
+            )
+            for _ in range(3)
+        ]
+    )
+    strat_fail = Strategist(
+        db=orch_db,
+        llm=llm_fail,
+        config=StrategistConfig(
+            max_repair_retries=2,
+            repair_state_errors=True,
+            validate_tool_profiles=True,
+        ),
+    )
+    with pytest.raises(OrphanDependencyError):
+        await strat_fail.plan_and_apply(created_campaign.id, "SNAP")
+    assert len(orch_db.list_tasks(created_campaign.id)) == before_count
+    assert len(strat_fail.last_call_telemetry) == 3
+
+    # 4. Fail closed on repeated UnknownToolProfileError.
+    llm_bad_prof = _FakePlannerLLM(
+        [
+            _resp(
+                json.dumps(
+                    {
+                        "action": "dispatch",
+                        "rationale": "Still bad profile",
+                        "new_tasks": [bad_prof],
+                    }
+                )
+            )
+            for _ in range(2)
+        ]
+    )
+    strat_bad_prof = Strategist(
+        db=orch_db,
+        llm=llm_bad_prof,
+        config=StrategistConfig(
+            max_repair_retries=1,
+            repair_state_errors=True,
+            validate_tool_profiles=True,
+        ),
+    )
+    with pytest.raises(UnknownToolProfileError):
+        await strat_bad_prof.plan_and_apply(created_campaign.id, "SNAP")
+
+    # 5. Config validation rejects non-bool flags.
+    with pytest.raises(ValueError):
+        StrategistConfig(repair_state_errors="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        StrategistConfig(validate_tool_profiles=1)  # type: ignore[arg-type]
+

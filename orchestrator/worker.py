@@ -65,7 +65,17 @@ _TRUNCATION_MARKER = "\n...[context truncated to token budget]"
 
 _WORKER_SYSTEM_PROMPT = (
     "You are an isolated, single-task Blackwall execution worker. "
-    "Use the provided tools strictly within scope to satisfy the task's acceptance criteria. "
+    "Use the provided tools strictly within scope to satisfy the task's acceptance criteria.\n"
+    "Runtime rules:\n"
+    "- `terminal` executes a single direct command with NO shell (argv only): NEVER use pipes (`|`), "
+    "chaining (`;`, `&&`, `||`), redirections (`>`, `<`, `2>/dev/null`, `2>&1`), `sudo`/`su`/`pkexec`, "
+    "or package installers (`pip`, `apt`, `dpkg`, `npm`).\n"
+    "- Do NOT run multi-binary `which a b c` checks (exits 1 if any binary is missing); "
+    "invoke the tool directly or check one binary at a time.\n"
+    "- If output is offloaded (`[artifact_offloaded] artifact_id=...`), inspect it with "
+    "`grep_artifact` or `read_artifact_lines` instead of re-running the command.\n"
+    "- Persist confirmed hosts, services, credentials, and findings immediately with `record_fact`, "
+    "and NEVER repeat vectors listed under `Negative Memory (failed_attempts)`.\n"
     "When done, respond with NO tool calls and a JSON object matching: "
     '{"status": "completed|failed|stuck|interrupted", "summary": "...", '
     '"new_facts_count": 0, "failed_attempts": [], "suggested_next_vectors": [], '
