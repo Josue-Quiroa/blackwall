@@ -1,4 +1,4 @@
-"""Blackwall orchestrator: contracts, SQLite WAL state, state machine, artifacts, and worker."""
+"""Blackwall orchestrator: contracts, SQLite WAL state, state machine, artifacts, worker, strategist, and runner."""
 
 from .artifacts import (
     ArtifactMiddleware,
@@ -31,6 +31,17 @@ from .contracts import (
     WorkerStatus,
 )
 from .db import DEFAULT_BUSY_TIMEOUT_MS, SCHEMA_VERSION, OrchestratorDB
+from .runner import CampaignRunner, CampaignRunResult, RunnerConfig
+from .snapshot import (
+    STRATEGIST_QUOTAS,
+    WORKER_QUOTAS,
+    SnapshotBuilder,
+    SnapshotQuotas,
+    SnapshotResult,
+    SnapshotSectionStats,
+    estimate_tokens,
+    truncate_text_to_tokens,
+)
 from .state_machine import (
     TERMINAL_STATUSES,
     VALID_TRANSITIONS,
@@ -43,6 +54,15 @@ from .state_machine import (
     TaskStateMachine,
     is_valid_transition,
     validate_dag,
+)
+from .strategist import (
+    Strategist,
+    StrategistBudgetExceededError,
+    StrategistConfig,
+    StrategistError,
+    StrategistOutcome,
+    StrategistOwnershipError,
+    StrategistSchemaError,
 )
 from .stuck_breaker import (
     StuckAction,
@@ -69,6 +89,8 @@ __all__ = [
     "ArtifactStore",
     "CampaignNotFoundError",
     "CampaignRecord",
+    "CampaignRunResult",
+    "CampaignRunner",
     "CampaignSpec",
     "CampaignStatus",
     "DEFAULT_BUSY_TIMEOUT_MS",
@@ -80,9 +102,22 @@ __all__ = [
     "OrchestratorModel",
     "OrchestratorStateError",
     "OrphanDependencyError",
+    "RunnerConfig",
     "SCHEMA_VERSION",
+    "STRATEGIST_QUOTAS",
+    "SnapshotBuilder",
+    "SnapshotQuotas",
+    "SnapshotResult",
+    "SnapshotSectionStats",
+    "Strategist",
     "StrategistAction",
+    "StrategistBudgetExceededError",
+    "StrategistConfig",
     "StrategistDecision",
+    "StrategistError",
+    "StrategistOutcome",
+    "StrategistOwnershipError",
+    "StrategistSchemaError",
     "StuckAction",
     "StuckBreaker",
     "StuckBreakerConfig",
@@ -96,6 +131,7 @@ __all__ = [
     "TaskStateMachine",
     "TaskStatus",
     "VALID_TRANSITIONS",
+    "WORKER_QUOTAS",
     "WorkerBudgetExceededError",
     "WorkerConfig",
     "WorkerResult",
@@ -103,6 +139,7 @@ __all__ = [
     "compute_command_hash",
     "count_tokens",
     "create_artifact_tools",
+    "estimate_tokens",
     "extract_exit_code",
     "grep_artifact",
     "is_valid_transition",
@@ -112,6 +149,7 @@ __all__ = [
     "read_artifact_lines",
     "sanitize_filename_segment",
     "sanitize_output_text",
+    "truncate_text_to_tokens",
     "truncate_to_token_budget",
     "validate_dag",
 ]
