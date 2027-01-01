@@ -319,14 +319,14 @@ class TestArtifactMiddlewareThresholds:
         artifact_store: ArtifactStore,
         middleware: ArtifactMiddleware,
     ) -> None:
-        # 1. query_facts 1-line valid JSON (~6,000 chars: >3500, <=12000) stays inline
-        items_mid = [{"host": f"10.0.0.{i}", "note": "x" * 60} for i in range(68)]
+        # 1. query_facts 1-line valid JSON (~4,000 chars: >3500, <=4500) stays inline
+        items_mid = [{"host": f"10.0.0.{i}", "note": "x" * 60} for i in range(44)]
         payload_mid = json.dumps(
             {"entity": "hosts", "count": len(items_mid), "items": items_mid},
             separators=(",", ":"),
         )
         assert "\n" not in payload_mid
-        assert 3500 < len(payload_mid) <= 12000
+        assert 3500 < len(payload_mid) <= 4500
         res_mid = middleware.process_output(
             tool_name="query_facts", arguments={"entity": "hosts"}, output=payload_mid
         )
@@ -334,14 +334,14 @@ class TestArtifactMiddlewareThresholds:
         assert res_mid.artifact is None
         assert res_mid.text == payload_mid
 
-        # 2. query_facts 1-line valid JSON (~16,000 chars: >12000) offloads pretty-printed
-        items_big = [{"host": f"10.1.0.{i}", "note": "y" * 80} for i in range(155)]
+        # 2. query_facts 1-line valid JSON (~6,000 chars: >4500) offloads pretty-printed
+        items_big = [{"host": f"10.1.0.{i}", "note": "y" * 60} for i in range(66)]
         payload_big = json.dumps(
             {"entity": "hosts", "count": len(items_big), "items": items_big},
             separators=(",", ":"),
         )
         assert "\n" not in payload_big
-        assert len(payload_big) > 12000
+        assert len(payload_big) > 4500
         res_big = middleware.process_output(
             tool_name="query_facts", arguments={"entity": "hosts"}, output=payload_big
         )
@@ -368,7 +368,7 @@ class TestArtifactMiddlewareThresholds:
         assert res_bad.offloaded is True
         assert res_bad.artifact is not None
 
-        # 4. Non-exempt tool (terminal) returning 1-line JSON (~6,000 chars) still offloads
+        # 4. Non-exempt tool (terminal) returning 1-line JSON (~4,000 chars) still offloads
         res_term = middleware.process_output(
             tool_name="terminal", arguments={"command": "echo json"}, output=payload_mid
         )

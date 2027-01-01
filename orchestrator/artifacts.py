@@ -79,7 +79,7 @@ class ArtifactPolicy:
         {"grep_artifact", "read_artifact_lines"}
     )
     structured_json_tools: frozenset[str] = frozenset({"query_facts"})
-    structured_json_max_inline_chars: int = 12000
+    structured_json_max_inline_chars: int = 4500
 
 
 @dataclass(frozen=True)

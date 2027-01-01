@@ -1204,3 +1204,109 @@ async def test_runner_config_limits_wal_checkpoint_and_error_paths(
         assert "campaign_max_cost_exceeded" in res_cost.stop_reason
     finally:
         db.close()
+
+
+async def test_runner_drains_pending_batch_before_replanning_on_completed_facts(
+    tmp_path: Path,
+) -> None:
+    """Completed tasks recording facts drain the queued batch; non-completed triggers replan."""
+    # Sub-case 1: 3 completed tasks recording facts & suggested_next_vectors -> 2 planner cycles
+    db_path = tmp_path / "batch_drain.db"
+    breaker = _make_pricing_breaker(max_cost_usd=50.0, max_steps=100)
+    llm = ScriptedLLMProvider(
+        strategist_script=[
+            _resp(
+                json.dumps(
+                    {
+                        "action": "dispatch",
+                        "rationale": "Dispatch 3 independent recon tasks.",
+                        "new_tasks": [
+                            _task_spec_json(phase="recon", objective="T1", priority=90),
+                            _task_spec_json(phase="recon", objective="T2", priority=80),
+                            _task_spec_json(phase="recon", objective="T3", priority=70),
+                        ],
+                    }
+                )
+            ),
+            _resp(json.dumps({"action": "finish", "rationale": "Batch complete."})),
+        ],
+        worker_script=[
+            _resp(_worker_done_json("T1 ok.", new_facts_count=1, suggested_next_vectors=["follow-up-1"])),
+            _resp(_worker_done_json("T2 ok.", new_facts_count=1, suggested_next_vectors=["follow-up-2"])),
+            _resp(_worker_done_json("T3 ok.", new_facts_count=1, suggested_next_vectors=["follow-up-3"])),
+        ],
+        budget_breaker=breaker,
+    )
+    db, _, runner = _build_runner(
+        db_path=db_path,
+        workspace_dir=tmp_path / "ws_drain",
+        llm=llm,
+        tools=[],
+        budget_breaker=breaker,
+    )
+    try:
+        res = await runner.start_campaign(
+            CampaignSpec(
+                name="Batch Drain",
+                objective="Drain queued tasks without redundant replanning.",
+                target_scope=["10.10.10.10"],
+                max_cost_usd=10.0,
+                max_steps=50,
+            )
+        )
+        assert res.campaign.status is CampaignStatus.COMPLETED
+        assert res.planner_cycles == 2
+        assert res.tasks_executed == 3
+        assert len(llm.strategist_calls) == 2
+    finally:
+        db.close()
+
+    # Sub-case 2: T1 ends STUCK while T2 is still pending -> replan fires immediately
+    db2_path = tmp_path / "batch_stuck_replan.db"
+    breaker2 = _make_pricing_breaker(max_cost_usd=50.0, max_steps=100)
+    llm2 = ScriptedLLMProvider(
+        strategist_script=[
+            _resp(
+                json.dumps(
+                    {
+                        "action": "dispatch",
+                        "rationale": "Dispatch 2 tasks.",
+                        "new_tasks": [
+                            _task_spec_json(phase="recon", objective="S1", priority=90),
+                            _task_spec_json(phase="recon", objective="S2", priority=80),
+                        ],
+                    }
+                )
+            ),
+            # Strategist gets invoked immediately after S1 is STUCK (before S2 runs)
+            _resp(json.dumps({"action": "finish", "rationale": "Pivot/stop after stuck."})),
+        ],
+        worker_script=[
+            _resp(_worker_done_json("S1 stuck.", status="stuck", new_facts_count=0)),
+        ],
+        budget_breaker=breaker2,
+    )
+    db2, _, runner2 = _build_runner(
+        db_path=db2_path,
+        workspace_dir=tmp_path / "ws_stuck",
+        llm=llm2,
+        tools=[],
+        budget_breaker=breaker2,
+    )
+    try:
+        res2 = await runner2.start_campaign(
+            CampaignSpec(
+                name="Batch Stuck Replan",
+                objective="Non-completed task must trigger immediate replan.",
+                target_scope=["10.10.10.10"],
+                max_cost_usd=10.0,
+                max_steps=50,
+            )
+        )
+        assert res2.campaign.status is CampaignStatus.COMPLETED
+        assert res2.planner_cycles == 2
+        assert res2.tasks_executed == 1
+        assert len(llm2.worker_calls) == 1
+    finally:
+        db2.close()
+

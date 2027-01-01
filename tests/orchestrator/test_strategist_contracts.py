@@ -724,7 +724,10 @@ def test_strategist_system_prompt_documents_operational_and_safety_rules() -> No
     assert "53" in _STRATEGIST_SYSTEM_PROMPT
     assert "80/443" in _STRATEGIST_SYSTEM_PROMPT
     assert '"action": "finish"' in _STRATEGIST_SYSTEM_PROMPT
+    assert "duplicate" in _STRATEGIST_SYSTEM_PROMPT.lower()
+    assert "## Tasks" in _STRATEGIST_SYSTEM_PROMPT
+    assert "8..12" in _STRATEGIST_SYSTEM_PROMPT
     # estimate_tokens counts punctuation chars individually; keep prompt + 2100 snapshot well under 3500.
-    assert estimate_tokens(_STRATEGIST_SYSTEM_PROMPT) <= 700
+    assert estimate_tokens(_STRATEGIST_SYSTEM_PROMPT) <= 780
 
 

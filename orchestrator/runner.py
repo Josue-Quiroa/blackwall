@@ -674,8 +674,6 @@ class CampaignRunner:
                 needs_replan = (
                     self.config.replan_after_every_task
                     or worker_result.status is not WorkerStatus.COMPLETED
-                    or worker_result.new_facts_count > 0
-                    or bool(worker_result.suggested_next_vectors)
                 )
 
         except KeyboardInterrupt:

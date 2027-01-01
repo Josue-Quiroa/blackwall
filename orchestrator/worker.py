@@ -9,6 +9,7 @@ budget enforcement (global ``budget.py`` breaker + local task limits),
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
@@ -70,11 +71,12 @@ _WORKER_SYSTEM_PROMPT = (
     "- `terminal` executes a single direct command with NO shell (argv only): NEVER use pipes (`|`), "
     "chaining (`;`, `&&`, `||`), redirections (`>`, `<`, `2>/dev/null`, `2>&1`), `sudo`/`su`/`pkexec`, "
     "or package installers (`pip`, `apt`, `dpkg`, `npm`).\n"
-    "- Do NOT run multi-binary `which a b c` checks (exits 1 if any binary is missing); "
-    "invoke the tool directly or check one binary at a time.\n"
+    "- Do NOT run multi-binary `which a b c` checks (exits 1 if any binary is missing) or tool-hunting (`ls /usr/bin`, `find /`); "
+    "invoke the tool directly (prefer `netexec smb` over `smbclient -L`).\n"
     "- If output is offloaded (`[artifact_offloaded] artifact_id=...`), inspect it with "
     "`grep_artifact` or `read_artifact_lines` instead of re-running the command.\n"
-    "- Persist confirmed hosts, services, credentials, and findings immediately with `record_fact`, "
+    "- Batch confirmed hosts/services/credentials/findings in `record_fact` (`entity=\"host\"` with `services=[...]` or batch `records`), "
+    "return final JSON immediately once acceptance criteria are met, "
     "and NEVER repeat vectors listed under `Negative Memory (failed_attempts)`.\n"
     "- AD anti-lockout: when domain lockout threshold is unknown, NEVER test more than 1-2 passwords "
     "per user (avoid account lockouts such as KDC_ERR_CLIENT_REVOKED).\n"
@@ -260,6 +262,84 @@ def _extract_usage_tokens(usage: Any) -> tuple[int, int]:
     p = int(raw_p) if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool) else 0
     c = int(raw_c) if isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool) else 0
     return max(0, p), max(0, c)
+
+
+_MAX_WORKER_PROMPT_TOKENS = 6500
+_KEEP_RECENT_TOOL_MSGS = 3
+_MAX_OLDER_TOOL_CHARS = 500
+_COMPACTED_TOOL_SUFFIX = (
+    "\n...[older tool output compacted; re-read artifact or query_facts if needed]"
+)
+
+
+def _llm_supports_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if ``fn`` accepts ``kwarg`` explicitly or via ``**kwargs``."""
+    try:
+        sig = inspect.signature(fn)
+    except (ValueError, TypeError):
+        return False
+    for name, param in sig.parameters.items():
+        if name == kwarg or param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _estimate_messages_tokens(messages: Sequence[dict[str, Any]]) -> int:
+    total = 0
+    for msg in messages:
+        content = msg.get("content")
+        if content:
+            total += estimate_tokens(str(content))
+        tcs = msg.get("tool_calls")
+        if tcs:
+            total += estimate_tokens(json.dumps(tcs, ensure_ascii=False))
+    return total
+
+
+def _compact_messages_for_llm(
+    messages: Sequence[dict[str, Any]],
+    *,
+    max_prompt_tokens: int = _MAX_WORKER_PROMPT_TOKENS,
+    keep_recent_tool_msgs: int = _KEEP_RECENT_TOOL_MSGS,
+    max_older_tool_chars: int = _MAX_OLDER_TOOL_CHARS,
+) -> list[dict[str, Any]]:
+    """Compact older oversized tool outputs without mutating caller messages."""
+    if _estimate_messages_tokens(messages) <= max_prompt_tokens:
+        return list(messages)
+
+    tool_indices = [idx for idx, msg in enumerate(messages) if msg.get("role") == "tool"]
+    protected_indices = (
+        set(tool_indices[-keep_recent_tool_msgs:])
+        if keep_recent_tool_msgs > 0
+        else set()
+    )
+
+    compacted: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
+        if idx in protected_indices or msg.get("role") != "tool":
+            compacted.append(msg)
+            continue
+        raw = str(msg.get("content") or "")
+        if len(raw) <= max_older_tool_chars:
+            compacted.append(msg)
+            continue
+        if raw.startswith("[artifact_offloaded]"):
+            first_nl = raw.find("\n")
+            if first_nl >= 0:
+                header = raw[:first_nl]
+                snippet = raw[first_nl + 1 : first_nl + 201].rstrip()
+                head = f"{header}\n{snippet}" if snippet else header
+            else:
+                head = raw[:350].rstrip()
+        else:
+            head = raw[:350].rstrip()
+        max_head = max(0, max_older_tool_chars - len(_COMPACTED_TOOL_SUFFIX))
+        if len(head) > max_head:
+            head = head[:max_head].rstrip()
+        new_msg = dict(msg)
+        new_msg["content"] = f"{head}{_COMPACTED_TOOL_SUFFIX}"
+        compacted.append(new_msg)
+    return compacted
 
 
 def _extract_or_estimate_tokens(
@@ -1025,13 +1105,21 @@ class EphemeralWorker:
             before_snap = (
                 global_breaker.snapshot() if global_breaker is not None else None
             )
+            llm_messages = _compact_messages_for_llm(messages)
             try:
                 response = await self.llm.generate(
                     system_prompt=_WORKER_SYSTEM_PROMPT,
-                    messages=list(messages),
+                    messages=llm_messages,
                     tools=active_tools,
                 )
             except BudgetExceededError as exc:
+                if global_breaker is not None and before_snap is not None:
+                    after_snap = global_breaker.snapshot()
+                    if len(after_snap.record_ids) > len(before_snap.record_ids):
+                        run_steps += max(0, after_snap.total_steps - before_snap.total_steps)
+                        run_cost_usd += max(
+                            0.0, after_snap.total_cost_usd - before_snap.total_cost_usd
+                        )
                 raise self._handle_global_budget_exceeded(
                     base_exc=exc,
                     task=running_task,
@@ -1052,6 +1140,13 @@ class EphemeralWorker:
                     source="worker",
                 )
             except BudgetExceededError as exc:
+                if global_breaker is not None and before_snap is not None:
+                    after_snap = global_breaker.snapshot()
+                    if len(after_snap.record_ids) > len(before_snap.record_ids):
+                        run_steps += max(0, after_snap.total_steps - before_snap.total_steps)
+                        run_cost_usd += max(
+                            0.0, after_snap.total_cost_usd - before_snap.total_cost_usd
+                        )
                 raise self._handle_global_budget_exceeded(
                     base_exc=exc,
                     task=running_task,
@@ -1065,7 +1160,7 @@ class EphemeralWorker:
             run_steps += 1
             run_cost_usd += call_cost
             p_tok, c_tok, is_est = _extract_or_estimate_tokens(
-                response, _WORKER_SYSTEM_PROMPT, messages
+                response, _WORKER_SYSTEM_PROMPT, llm_messages
             )
             resp_model = str(getattr(response, "model", None) or model_name)
             self.db.append_task_event(
@@ -1370,12 +1465,15 @@ class EphemeralWorker:
                 global_breaker.snapshot() if global_breaker is not None else None
             )
             try:
-                close_resp = await self.llm.generate(
-                    system_prompt=_CLOSING_SYSTEM_PROMPT,
-                    messages=[{"role": "user", "content": compact_trace}],
-                    tools=None,
-                    max_tokens=self.config.closing_max_tokens,
-                )
+                close_kwargs: dict[str, Any] = {
+                    "system_prompt": _CLOSING_SYSTEM_PROMPT,
+                    "messages": [{"role": "user", "content": compact_trace}],
+                    "tools": None,
+                    "max_tokens": self.config.closing_max_tokens,
+                }
+                if _llm_supports_kwarg(self.llm.generate, "count_step"):
+                    close_kwargs["count_step"] = False
+                close_resp = await self.llm.generate(**close_kwargs)
                 # Closing synthesis adds USD cost ONLY; steps_used stays equal to loop turns.
                 close_cost = self._account_llm_call(
                     breaker=global_breaker,

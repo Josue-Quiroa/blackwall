@@ -1409,3 +1409,270 @@ def test_worker_system_prompt_documents_anti_lockout_rule() -> None:
     assert "KDC_ERR_CLIENT_REVOKED" in _WORKER_SYSTEM_PROMPT
 
 
+def test_worker_system_prompt_documents_step_efficiency_rules() -> None:
+    from orchestrator.worker import _WORKER_SYSTEM_PROMPT
+
+    assert "batch" in _WORKER_SYSTEM_PROMPT.lower()
+    assert "services" in _WORKER_SYSTEM_PROMPT
+    assert "ls /usr/bin" in _WORKER_SYSTEM_PROMPT
+    assert "find /" in _WORKER_SYSTEM_PROMPT
+    assert "netexec smb" in _WORKER_SYSTEM_PROMPT
+    assert "smbclient -L" in _WORKER_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_llm_generate_respects_count_step_flag() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from pentestagent.llm.llm import LLM, ModelConfig
+
+    breaker = BudgetCircuitBreaker(
+        global_limits=BudgetLimits(max_cost_usd=10.0, max_steps=10),
+        pricing_table=_make_pricing_table(rate_per_million=1000.0),
+    )
+    llm = LLM(model="test-model", config=ModelConfig(), budget_breaker=breaker)
+    fake_choice = SimpleNamespace(
+        message=SimpleNamespace(content="ok", tool_calls=None),
+        finish_reason="stop",
+    )
+    fake_resp = SimpleNamespace(
+        choices=[fake_choice],
+        usage={"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+        model="test-model",
+    )
+    llm._litellm = MagicMock()
+    llm._litellm.acompletion = AsyncMock(return_value=fake_resp)
+
+    await llm.generate(
+        system_prompt="sys",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=None,
+        count_step=False,
+    )
+    snap_after_no_step = breaker.snapshot()
+    assert snap_after_no_step.total_steps == 0
+    assert snap_after_no_step.total_cost_usd > 0.0
+
+    await llm.generate(
+        system_prompt="sys",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=None,
+    )
+    snap_after_default = breaker.snapshot()
+    assert snap_after_default.total_steps == 1
+    assert snap_after_default.total_cost_usd > snap_after_no_step.total_cost_usd
+
+
+@pytest.mark.asyncio
+async def test_worker_closing_does_not_burn_breaker_step_and_tripping_step_reconciles(
+    orch_db: OrchestratorDB,
+    state_machine: TaskStateMachine,
+    created_campaign: CampaignRecord,
+    tmp_path: Path,
+) -> None:
+    # Part 1: closing call passes count_step=False so breaker steps == worker result steps_used
+    class _StepAwareFakeLLM:
+        def __init__(self, responses: list[LLMResponse], breaker: BudgetCircuitBreaker) -> None:
+            self.model = "test-model"
+            self.budget_breaker = breaker
+            self._responses = list(responses)
+            self.count_step_calls: list[bool] = []
+
+        def clear_memory(self) -> None:
+            return None
+
+        async def generate(
+            self,
+            system_prompt: str,
+            messages: list[dict[str, Any]],
+            tools: Optional[list[Tool]] = None,
+            stream: bool = False,
+            max_tokens: Optional[int] = None,
+            count_step: bool = True,
+        ) -> LLMResponse:
+            del system_prompt, messages, tools, stream, max_tokens
+            self.count_step_calls.append(count_step)
+            self.budget_breaker.check_before_call(model=self.model)
+            item = self._responses.pop(0)
+            usage = item.usage or {}
+            self.budget_breaker.record_call(
+                model=item.model or self.model,
+                prompt_tokens=int(usage.get("prompt_tokens", 0)),
+                completion_tokens=int(usage.get("completion_tokens", 0)),
+                count_step=count_step,
+                source="generate",
+            )
+            return item
+
+    breaker1 = BudgetCircuitBreaker(
+        global_limits=BudgetLimits(max_cost_usd=10.0, max_steps=10),
+        pricing_table=_make_pricing_table(rate_per_million=1000.0),
+    )
+    failing_tool = _make_tool("probe", lambda args, rt: "Exit Code: 1\nError: nope")
+    llm1 = _StepAwareFakeLLM(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[_tc("c1", "probe", {"k": 1})],
+                usage=_usage(100, 0),
+                model="test-model",
+                finish_reason="tool_calls",
+            ),
+            LLMResponse(
+                content="",
+                tool_calls=[_tc("c2", "probe", {"k": 1})],
+                usage=_usage(100, 0),
+                model="test-model",
+                finish_reason="tool_calls",
+            ),
+            LLMResponse(
+                content="",
+                tool_calls=[_tc("c3", "probe", {"k": 1})],
+                usage=_usage(100, 0),
+                model="test-model",
+                finish_reason="tool_calls",
+            ),
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "status": "stuck",
+                        "summary": "Stopped on repeated error",
+                        "new_facts_count": 0,
+                        "failed_attempts": [],
+                        "suggested_next_vectors": [],
+                        "steps_used": 0,
+                        "cost_used_usd": 0.0,
+                    }
+                ),
+                tool_calls=None,
+                usage=_usage(50, 0),
+                model="test-model",
+                finish_reason="stop",
+            ),
+        ],
+        breaker1,
+    )
+    t1 = state_machine.create_task(
+        created_campaign.id, make_task_spec(max_steps=10, max_cost_usd=5.0)
+    )
+    store1 = ArtifactStore(orch_db, tmp_path / "ws_step1")
+    w1 = EphemeralWorker(
+        db=orch_db,
+        state_machine=state_machine,
+        llm=llm1,
+        runtime=_FakeRuntime(),
+        tools=[failing_tool],
+        artifact_store=store1,
+        budget_breaker=breaker1,
+        config=WorkerConfig(stuck_config=StuckBreakerConfig(max_steps=10, abort_on_repeat_count=3)),
+    )
+    res1 = await w1.run(t1)
+    assert res1.status is WorkerStatus.STUCK
+    assert res1.steps_used == 3
+    assert llm1.count_step_calls == [True, True, True, False]
+    assert breaker1.snapshot().total_steps == res1.steps_used
+    assert breaker1.snapshot().total_cost_usd == pytest.approx(res1.cost_used_usd)
+
+    # Part 2: MAX_STEPS trips inside generate() after billing step 2 -> DB reconciles to 2
+    breaker2 = BudgetCircuitBreaker(
+        global_limits=BudgetLimits(max_cost_usd=10.0, max_steps=2),
+        pricing_table=_make_pricing_table(rate_per_million=1000.0),
+    )
+    llm2 = _StepAwareFakeLLM(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[_tc("s1", "probe", {"k": 1})],
+                usage=_usage(100, 0),
+                model="test-model",
+                finish_reason="tool_calls",
+            ),
+            LLMResponse(
+                content="",
+                tool_calls=[_tc("s2", "probe", {"k": 2})],
+                usage=_usage(100, 0),
+                model="test-model",
+                finish_reason="tool_calls",
+            ),
+        ],
+        breaker2,
+    )
+    t2 = state_machine.create_task(
+        created_campaign.id, make_task_spec(max_steps=10, max_cost_usd=5.0)
+    )
+    store2 = ArtifactStore(orch_db, tmp_path / "ws_step2")
+    w2 = EphemeralWorker(
+        db=orch_db,
+        state_machine=state_machine,
+        llm=llm2,
+        runtime=_FakeRuntime(),
+        tools=[failing_tool],
+        artifact_store=store2,
+        budget_breaker=breaker2,
+    )
+    with pytest.raises(WorkerBudgetExceededError) as exc_info:
+        await w2.run(t2)
+    assert breaker2.snapshot().total_steps == 2
+    assert exc_info.value.worker_result.steps_used == 2
+    assert exc_info.value.task_record.steps_used == 2
+    assert exc_info.value.worker_result.cost_used_usd == pytest.approx(
+        breaker2.snapshot().total_cost_usd
+    )
+
+
+def test_worker_compacts_older_tool_outputs_when_prompt_grows() -> None:
+    from orchestrator.worker import _compact_messages_for_llm, _estimate_messages_tokens
+
+    small_msgs: list[dict[str, Any]] = [
+        {"role": "user", "content": "Task ID: t-1\nObjective: scan"},
+        {"role": "assistant", "content": "", "tool_calls": []},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    assert _compact_messages_for_llm(small_msgs) == small_msgs
+
+    big_body = "X" * 3200
+    offload_msg = (
+        "[artifact_offloaded] artifact_id=art-abc123 tool=terminal exit_code=0 lines=400 bytes=20000\n"
+        + ("line sample " * 260)
+    )
+    msgs: list[dict[str, Any]] = [{"role": "user", "content": "Task ID: t-big\nObjective: audit"}]
+    for i in range(10):
+        msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}"}]})
+        if i == 1:
+            content = offload_msg
+        elif i == 2:
+            content = "short ok"
+        else:
+            content = f"TOOL_{i}_" + big_body
+        msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": content})
+
+    original_snapshot = [dict(m) for m in msgs]
+    before_toks = _estimate_messages_tokens(msgs)
+    assert before_toks > 6500
+
+    compacted = _compact_messages_for_llm(msgs)
+    after_toks = _estimate_messages_tokens(compacted)
+
+    # Original messages untouched
+    assert msgs == original_snapshot
+    # Initial prompt preserved verbatim
+    assert compacted[0]["content"] == msgs[0]["content"]
+    # Last 3 tool messages preserved verbatim
+    tool_indices = [idx for idx, m in enumerate(msgs) if m.get("role") == "tool"]
+    for recent_idx in tool_indices[-3:]:
+        assert compacted[recent_idx]["content"] == msgs[recent_idx]["content"]
+    # Short older tool message preserved verbatim
+    assert compacted[tool_indices[2]]["content"] == "short ok"
+    # Older large tool messages compacted & artifact header preserved
+    for pos, older_idx in enumerate(tool_indices[:-3]):
+        if pos == 2:
+            continue
+        txt = str(compacted[older_idx]["content"])
+        assert len(txt) <= 600
+        assert "older tool output compacted" in txt
+    assert "[artifact_offloaded] artifact_id=art-abc123" in str(compacted[tool_indices[1]]["content"])
+    assert after_toks < before_toks * 0.5
+
+
+

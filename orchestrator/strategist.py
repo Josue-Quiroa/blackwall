@@ -73,7 +73,9 @@ _STRATEGIST_SYSTEM_PROMPT = (
     "- Respect Negative Memory (failed_attempts) and pivot away from dead-end vectors.\n"
     "- AD anti-lockout: if lockout threshold is unknown, NEVER test >1-2 passwords/user (avoid KDC_ERR_CLIENT_REVOKED).\n"
     "- Skip closed/unconfirmed ports absent from `## Confirmed Facts` (no dig/nslookup w/o 53; no web w/o 80/443).\n"
-    '- Early finish: emit `"action": "finish"` once viable scope vectors are exhausted and findings consolidated.'
+    '- Early finish: emit `"action": "finish"` once viable scope vectors are exhausted and findings consolidated.\n'
+    "- Never duplicate pending/completed/stuck/failed tasks in `## Tasks`; cap follow-ups per exhausted/read-only endpoint at <=2.\n"
+    "- Keep per-task `max_steps` tight: 8..12 for recon/enum/verify, 10..15 for web/ad/exploit."
 )
 
 
