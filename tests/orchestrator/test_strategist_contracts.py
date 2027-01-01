@@ -712,3 +712,19 @@ async def test_strategist_repair_state_errors_recovers_orphan_dep_and_unknown_pr
     with pytest.raises(ValueError):
         StrategistConfig(validate_tool_profiles=1)  # type: ignore[arg-type]
 
+
+def test_strategist_system_prompt_documents_operational_and_safety_rules() -> None:
+    from orchestrator.snapshot import estimate_tokens
+    from orchestrator.strategist import _STRATEGIST_SYSTEM_PROMPT
+
+    assert "lockout" in _STRATEGIST_SYSTEM_PROMPT.lower()
+    assert "1-2" in _STRATEGIST_SYSTEM_PROMPT
+    assert "KDC_ERR_CLIENT_REVOKED" in _STRATEGIST_SYSTEM_PROMPT
+    assert "## Confirmed Facts" in _STRATEGIST_SYSTEM_PROMPT
+    assert "53" in _STRATEGIST_SYSTEM_PROMPT
+    assert "80/443" in _STRATEGIST_SYSTEM_PROMPT
+    assert '"action": "finish"' in _STRATEGIST_SYSTEM_PROMPT
+    # estimate_tokens counts punctuation chars individually; keep prompt + 2100 snapshot well under 3500.
+    assert estimate_tokens(_STRATEGIST_SYSTEM_PROMPT) <= 700
+
+

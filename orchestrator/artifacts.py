@@ -78,6 +78,8 @@ class ArtifactPolicy:
     exempt_tools: frozenset[str] = frozenset(
         {"grep_artifact", "read_artifact_lines"}
     )
+    structured_json_tools: frozenset[str] = frozenset({"query_facts"})
+    structured_json_max_inline_chars: int = 12000
 
 
 @dataclass(frozen=True)
@@ -893,6 +895,19 @@ class ArtifactMiddleware:
             len(clean_text) > policy.max_inline_chars
             or line_count > policy.max_inline_lines
         )
+        if tool_name in policy.structured_json_tools and line_count <= 1:
+            try:
+                parsed_json = json.loads(clean_text)
+            except ValueError:
+                parsed_json = None
+            if isinstance(parsed_json, (dict, list)):
+                if len(clean_text) <= policy.structured_json_max_inline_chars:
+                    exceeds = False
+                else:
+                    clean_text = json.dumps(parsed_json, indent=2, ensure_ascii=False)
+                    byte_size = len(clean_text.encode("utf-8", errors="replace"))
+                    line_count = _count_lines(clean_text)
+                    exceeds = True
 
         if not exceeds and not policy.persist_below_threshold:
             return ArtifactProcessResult(

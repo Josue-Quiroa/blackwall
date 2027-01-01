@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -307,6 +308,8 @@ class OrchestratorDB:
             raise ValueError("busy_timeout_ms must be a non-negative integer")
         self.db_path = Path(db_path)
         self.busy_timeout_ms = busy_timeout_ms
+        self._lock = threading.RLock()
+        self._conn: Optional[sqlite3.Connection] = None
         self._closed = False
         self.initialize()
 
@@ -322,35 +325,52 @@ class OrchestratorDB:
             raise RuntimeError("OrchestratorDB is closed")
 
     def close(self) -> None:
-        """Checkpoint WAL and mark this repository closed for clean Windows cleanup."""
-        if self._closed:
-            return
-        try:
-            if self.db_path.exists():
-                timeout_sec = max(1.0, self.busy_timeout_ms / 1000.0)
-                conn = sqlite3.connect(
-                    str(self.db_path),
-                    timeout=timeout_sec,
-                    isolation_level=None,
-                )
-                try:
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                finally:
-                    conn.close()
-        except sqlite3.Error as exc:
-            logger.warning("WAL checkpoint during close failed for %s: %s", self.db_path, exc)
-        finally:
+        """Close persistent connection, checkpoint WAL, and mark repository closed."""
+        with self._lock:
+            if self._closed:
+                return
+            conn = self._conn
+            self._conn = None
             self._closed = True
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error as exc:
+                    logger.warning(
+                        "Closing SQLite connection failed for %s: %s",
+                        self.db_path,
+                        exc,
+                    )
+            try:
+                if self.db_path.exists():
+                    timeout_sec = max(1.0, self.busy_timeout_ms / 1000.0)
+                    chk_conn = sqlite3.connect(
+                        str(self.db_path),
+                        timeout=timeout_sec,
+                        isolation_level=None,
+                    )
+                    try:
+                        chk_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    finally:
+                        chk_conn.close()
+            except sqlite3.Error as exc:
+                logger.warning(
+                    "WAL checkpoint during close failed for %s: %s",
+                    self.db_path,
+                    exc,
+                )
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _get_or_open_connection(self) -> sqlite3.Connection:
         self._ensure_open()
+        if self._conn is not None:
+            return self._conn
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         timeout_sec = max(1.0, self.busy_timeout_ms / 1000.0)
         conn = sqlite3.connect(
             str(self.db_path),
             timeout=timeout_sec,
             isolation_level=None,
+            check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
         try:
@@ -373,9 +393,16 @@ class OrchestratorDB:
                         time.sleep(0.02 * min(attempt + 1, 10))
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA synchronous=NORMAL")
-            yield conn
-        finally:
+        except BaseException:
             conn.close()
+            raise
+        self._conn = conn
+        return conn
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            yield self._get_or_open_connection()
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

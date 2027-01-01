@@ -1400,3 +1400,12 @@ def test_worker_system_prompt_documents_shell_free_and_artifact_rules() -> None:
     assert "record_fact" in _WORKER_SYSTEM_PROMPT
     assert "Negative Memory" in _WORKER_SYSTEM_PROMPT
 
+
+def test_worker_system_prompt_documents_anti_lockout_rule() -> None:
+    from orchestrator.worker import _WORKER_SYSTEM_PROMPT
+
+    assert "lockout" in _WORKER_SYSTEM_PROMPT.lower()
+    assert "1-2" in _WORKER_SYSTEM_PROMPT
+    assert "KDC_ERR_CLIENT_REVOKED" in _WORKER_SYSTEM_PROMPT
+
+

@@ -70,7 +70,10 @@ _STRATEGIST_SYSTEM_PROMPT = (
     "leave `depends_on: []` and use `priority` to order tasks within a batch.\n"
     "- `tool_profile` MUST be one of the 8 exact canonical names: "
     "recon, enum, web, ad, exploit, privesc, lateral, verify.\n"
-    "- Respect Negative Memory (failed_attempts) and pivot away from dead-end vectors."
+    "- Respect Negative Memory (failed_attempts) and pivot away from dead-end vectors.\n"
+    "- AD anti-lockout: if lockout threshold is unknown, NEVER test >1-2 passwords/user (avoid KDC_ERR_CLIENT_REVOKED).\n"
+    "- Skip closed/unconfirmed ports absent from `## Confirmed Facts` (no dig/nslookup w/o 53; no web w/o 80/443).\n"
+    '- Early finish: emit `"action": "finish"` once viable scope vectors are exhausted and findings consolidated.'
 )
 
 
@@ -232,13 +235,6 @@ def _extract_or_estimate_tokens(
     p_est = estimate_tokens("\n".join(prompt_parts))
     c_est = estimate_tokens(str(getattr(response, "content", None) or ""))
     return p_est, c_est, True
-    if not isinstance(usage, dict):
-        return 0, 0
-    raw_p = usage.get("prompt_tokens", 0)
-    raw_c = usage.get("completion_tokens", 0)
-    p = int(raw_p) if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool) else 0
-    c = int(raw_c) if isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool) else 0
-    return max(0, p), max(0, c)
 
 
 def _extract_strict_json_object(raw_text: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:

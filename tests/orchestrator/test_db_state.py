@@ -484,3 +484,93 @@ class TestSecurityWindowsAndConcurrency:
         db2.close()
         with pytest.raises(RuntimeError, match="closed"):
             db2.list_campaigns()
+
+    def test_persistent_connection_reused_across_operations(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db_path = tmp_path / "persistent.db"
+        real_connect = sqlite3.connect
+        connect_calls = 0
+
+        def _counting_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+            nonlocal connect_calls
+            if args and str(db_path) in str(args[0]):
+                connect_calls += 1
+            return real_connect(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(sqlite3, "connect", _counting_connect)
+
+        db = OrchestratorDB(db_path)
+        camp = db.create_campaign(
+            CampaignSpec(
+                name="Persistent",
+                objective="Verify single persistent WAL connection",
+                target_scope=["10.30.0.1"],
+                max_cost_usd=5.0,
+            )
+        )
+        for i in range(25):
+            t = db.insert_task(
+                camp.id, make_task_spec(host=f"10.30.0.{i + 1}"), task_id=f"pt-{i}"
+            )
+            db.append_task_event(camp.id, t.id, "created", to_status=TaskStatus.PENDING)
+            db.append_task_event(camp.id, t.id, "note", to_status=TaskStatus.PENDING)
+        for _ in range(25):
+            _ = db.get_campaign(camp.id)
+            _ = db.list_tasks(camp.id)
+            _ = db.list_task_events(camp.id)
+
+        assert connect_calls == 1
+        db.close()
+        assert connect_calls <= 2
+
+        for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            if candidate.exists():
+                candidate.unlink()
+        assert not db_path.exists()
+
+    def test_multithreaded_writes_and_clean_windows_unlink_after_close(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "mt_unlink.db"
+        db = OrchestratorDB(db_path)
+        camp = db.create_campaign(
+            CampaignSpec(
+                name="MT Unlink",
+                objective="Verify cross-thread close and Windows unlink",
+                target_scope=["10.40.0.1"],
+                max_cost_usd=5.0,
+            )
+        )
+
+        def _worker(idx: int) -> None:
+            task = db.insert_task(
+                camp.id,
+                make_task_spec(host=f"10.40.0.{idx}", priority=(idx % 100) + 1),
+                task_id=f"mt-{idx}",
+            )
+            db.append_task_event(camp.id, task.id, "created", to_status=TaskStatus.PENDING)
+            db.record_failed_attempt(
+                camp.id,
+                task.id,
+                FailedAttemptRecord(
+                    host=task.host,
+                    service="smb",
+                    technique="spray",
+                    reason="denied",
+                ),
+            )
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(_worker, range(1, 25)))
+
+        assert len(db.list_tasks(camp.id)) == 24
+        assert len(db.list_task_events(camp.id)) == 24
+        assert len(db.list_failed_attempts(camp.id)) == 24
+
+        db.close()
+        for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            if candidate.exists():
+                candidate.unlink()
+        assert not db_path.exists()
+

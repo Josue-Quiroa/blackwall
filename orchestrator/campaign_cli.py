@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import math
 import os
 import re
+import sqlite3
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Optional
@@ -19,7 +22,12 @@ from rich.table import Table
 
 from pentestagent.config.constants import DEFAULT_MODEL
 from pentestagent.llm.budget import BudgetCircuitBreaker, BudgetLimits
-from pentestagent.store import FactStore, get_facts_db_path, set_facts_db_path
+from pentestagent.store import (
+    FactStore,
+    get_facts_db_path,
+    render_facts_markdown,
+    set_facts_db_path,
+)
 from pentestagent.store.sqlite_store import redact_secrets_in_text
 from pentestagent.tools.registry import Tool
 from pentestagent.workspaces.validation import (
@@ -62,6 +70,58 @@ DepsFactory = Callable[..., Awaitable[CampaignRuntimeDeps]]
 
 _BEARER_RE = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{6,}")
 _TOKEN_FLAG_RE = re.compile(r"(?i)(--token(?:=|\s+))[^\s\"']+")
+_REQUIRED_FACT_TABLES: frozenset[str] = frozenset(
+    {"hosts", "services", "credentials", "findings"}
+)
+
+
+def _redact_multiline(text: str) -> str:
+    redacted = redact_secrets_in_text(text)
+    redacted = _BEARER_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _TOKEN_FLAG_RE.sub(r"\1[REDACTED]", redacted)
+    return redacted
+
+
+class _ReadOnlyFactStore(FactStore):
+    """Read-only FactStore adapter that never runs migrations or mutates SQLite."""
+
+    def __init__(self, db_path: Path, *, busy_timeout_ms: int = 5000) -> None:
+        self.db_path = Path(db_path)
+        self.busy_timeout_ms = busy_timeout_ms
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+        timeout_sec = max(1.0, self.busy_timeout_ms / 1000.0)
+        conn = sqlite3.connect(
+            uri,
+            uri=True,
+            timeout=timeout_sec,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
+            conn.execute("PRAGMA query_only=ON")
+            yield conn
+        finally:
+            conn.close()
+
+
+def _render_facts_markdown_readonly(db_path: Path) -> str:
+    """Render FactStore Markdown strictly read-only, returning '' if absent."""
+    store = _ReadOnlyFactStore(db_path)
+    with store._connect() as conn:
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    existing_tables = {str(r["name"]) for r in rows}
+    if not _REQUIRED_FACT_TABLES.issubset(existing_tables):
+        return ""
+    facts_md = render_facts_markdown(store)
+    if not facts_md:
+        return ""
+    return _redact_multiline(facts_md)
 
 
 def _safe_text(value: Optional[str], *, max_len: int = 240) -> str:
@@ -197,7 +257,12 @@ def _result_exit_code(result: CampaignRunResult) -> int:
     return EXIT_FAILED
 
 
-def _print_run_summary(console: Console, result: CampaignRunResult) -> None:
+def _print_run_summary(
+    console: Console,
+    result: CampaignRunResult,
+    *,
+    db_path: Optional[Path] = None,
+) -> None:
     c = result.campaign
     table = Table(title="Campaign Run Summary")
     table.add_column("Field", style="cyan")
@@ -208,6 +273,8 @@ def _print_run_summary(console: Console, result: CampaignRunResult) -> None:
     table.add_row("Tasks Executed", str(result.tasks_executed))
     table.add_row("Cost USD", f"${c.cost_used_usd:.4f} / ${c.max_cost_usd:.4f}")
     table.add_row("Steps", f"{c.steps_used} / {c.max_steps}")
+    if db_path is not None:
+        table.add_row("Database", _safe_text(str(db_path.resolve()), max_len=300))
     table.add_row("Stop Reason", _safe_text(result.stop_reason, max_len=300))
     console.print(table)
 
@@ -499,6 +566,13 @@ def register_campaign_subparser(subparsers: Any) -> argparse.ArgumentParser:
         help="Optional UTF-8 file path to write the rendered report",
     )
     rep_p.add_argument(
+        "--include-facts",
+        action="store_true",
+        default=False,
+        dest="include_facts",
+        help="Include read-only FactStore Markdown report alongside metrics",
+    )
+    rep_p.add_argument(
         "--db",
         "--facts-db",
         default=None,
@@ -641,7 +715,7 @@ def handle_campaign_run(
                 ),
             )
             result = await runner.start_campaign(spec)
-            _print_run_summary(out, result)
+            _print_run_summary(out, result, db_path=db_path)
             return _result_exit_code(result)
         finally:
             if deps is not None and deps.cleanup is not None:
@@ -751,7 +825,7 @@ def handle_campaign_resume(
                 ),
             )
             result = await runner.resume_campaign(campaign_id)
-            _print_run_summary(out, result)
+            _print_run_summary(out, result, db_path=db_path)
             return _result_exit_code(result)
         finally:
             if deps is not None and deps.cleanup is not None:
@@ -1011,6 +1085,24 @@ def handle_campaign_report(
         if report_format == "json"
         else analyzer.to_markdown(report)
     )
+
+    if bool(getattr(args, "include_facts", False)):
+        facts_md = _render_facts_markdown_readonly(db_path)
+        if report_format == "json":
+            payload = json.loads(rendered)
+            payload["facts_markdown"] = facts_md
+            rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        else:
+            facts_section = (
+                facts_md.lstrip()
+                if facts_md.strip()
+                else "*No facts recorded in FactStore for this database.*\n"
+            )
+            rendered = (
+                rendered.rstrip()
+                + "\n\n---\n\n# FactStore Findings Report\n\n"
+                + facts_section
+            )
 
     output_path_raw = getattr(args, "output_path", None)
     if output_path_raw:

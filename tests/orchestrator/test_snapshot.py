@@ -196,7 +196,7 @@ def test_strategist_snapshot_byte_for_byte_determinism(
     assert snap1.sections == snap2.sections
 
 
-def test_strategist_snapshot_hard_cap_2500_with_500_facts_and_200_failures(
+def test_strategist_snapshot_hard_cap_2100_with_500_facts_and_200_failures(
     orch_db: OrchestratorDB,
     state_machine: TaskStateMachine,
     created_campaign: CampaignRecord,
@@ -213,15 +213,28 @@ def test_strategist_snapshot_hard_cap_2500_with_500_facts_and_200_failures(
     )
     assert total_facts == 500
 
+    assert STRATEGIST_QUOTAS.max_total_tokens == 2100
+    assert STRATEGIST_QUOTAS.objective_budget_tokens == 180
+    assert STRATEGIST_QUOTAS.facts_tokens == 950
+    assert STRATEGIST_QUOTAS.tasks_tokens == 470
+    assert STRATEGIST_QUOTAS.failed_attempts_tokens == 500
+    assert (
+        STRATEGIST_QUOTAS.objective_budget_tokens
+        + STRATEGIST_QUOTAS.facts_tokens
+        + STRATEGIST_QUOTAS.tasks_tokens
+        + STRATEGIST_QUOTAS.failed_attempts_tokens
+        == 2100
+    )
+
     builder = SnapshotBuilder(orch_db, fact_store)
     snap = builder.build_strategist_snapshot(
         created_campaign.id, planner_cycle=2, max_planner_cycles=10
     )
 
     assert snap.mode == "strategist"
-    assert snap.max_tokens == 2500
-    assert snap.total_tokens <= 2500
-    assert estimate_tokens(snap.text) <= 2500
+    assert snap.max_tokens == 2100
+    assert snap.total_tokens <= 2100
+    assert estimate_tokens(snap.text) <= 2100
 
     # Per-section fixed ceilings strictly enforced.
     assert snap.sections["objective_budget"].max_tokens == STRATEGIST_QUOTAS.objective_budget_tokens
@@ -434,7 +447,7 @@ def test_snapshot_redacts_secrets_and_handles_hostile_strings(
 
     assert secret_key not in snap.text
     assert "[REDACTED]" in snap.text
-    assert snap.total_tokens <= 2500
+    assert snap.total_tokens <= 2100
     for sec in snap.sections.values():
         assert sec.tokens <= sec.max_tokens
 
@@ -446,7 +459,7 @@ def test_snapshot_empty_campaign_and_missing_campaign_error(
     builder = SnapshotBuilder(orch_db, fact_store=None)
     snap = builder.build_strategist_snapshot(created_campaign.id)
 
-    assert snap.total_tokens <= 2500
+    assert snap.total_tokens <= 2100
     assert "(none)" in snap.text
     assert snap.sections["facts"].total == 0
     assert snap.sections["tasks"].total == 0

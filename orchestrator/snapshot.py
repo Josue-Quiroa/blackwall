@@ -67,10 +67,10 @@ class SnapshotQuotas:
 
 
 STRATEGIST_QUOTAS = SnapshotQuotas(
-    max_total_tokens=2500,
-    objective_budget_tokens=200,
-    facts_tokens=1200,
-    tasks_tokens=600,
+    max_total_tokens=2100,
+    objective_budget_tokens=180,
+    facts_tokens=950,
+    tasks_tokens=470,
     failed_attempts_tokens=500,
 )
 
@@ -726,7 +726,7 @@ class SnapshotBuilder:
         planner_cycle: Optional[int] = None,
         max_planner_cycles: Optional[int] = None,
     ) -> SnapshotResult:
-        """Build a deterministic snapshot bounded to ``<= 2,500`` tokens for Strategist."""
+        """Build a deterministic snapshot bounded to ``<= 2,100`` tokens for Strategist."""
         return self._assemble_snapshot(
             campaign_id=campaign_id,
             mode="strategist",

@@ -1056,3 +1056,134 @@ def test_metrics_edge_cases_and_health_warnings(tmp_path: Path) -> None:
     with pytest.raises(CampaignNotFoundError):
         CampaignMetricsAnalyzer(empty_db).analyze("camp-warn")
 
+
+def test_cli_campaign_report_include_facts_readonly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pentestagent.store import FactStore
+
+    # Case 1: Populated FactStore + OrchestratorDB in same file
+    db_path = tmp_path / "report_facts.db"
+    facts = FactStore(db_path)
+    facts.upsert_host("10.50.0.10", os="Windows Server 2022", scope_tag="in_scope")
+    facts.upsert_service("10.50.0.10", 445, proto="tcp", service="smb", version="SMBv3")
+    facts.upsert_credential(
+        username="svc_lab",
+        secret_type="password",
+        secret_ref_or_redacted="sk-secretfacttoken1234567890",
+        source="kerberoast",
+        valid=True,
+    )
+    facts.upsert_finding(
+        title="SMB Signing Disabled",
+        severity="high",
+        target="10.50.0.10",
+        status="confirmed",
+        verified=True,
+        evidence_cmd="nxc smb 10.50.0.10",
+        evidence_output="signing:False",
+        source_tool="netexec",
+    )
+
+    db = OrchestratorDB(db_path)
+    try:
+        sm = TaskStateMachine(db)
+        camp = db.create_campaign(
+            CampaignSpec(
+                name="Facts Report Lab",
+                objective="Verify --include-facts output and strict read-only safety.",
+                target_scope=["10.50.0.10"],
+                max_cost_usd=10.0,
+                max_steps=50,
+            ),
+            campaign_id="camp-facts-rep",
+        )
+        t1 = sm.create_task(
+            camp.id,
+            make_task_spec(host="10.50.0.10", tool_profile="recon"),
+            task_id="t1",
+        )
+        sm.transition_task(t1.id, TaskStatus.RUNNING, reason="start")
+        sm.transition_task(t1.id, TaskStatus.COMPLETED, reason="done", delta_steps=1, delta_cost_usd=0.05)
+        db.record_campaign_usage(camp.id, delta_steps=1, delta_cost_usd=0.05)
+        db.update_campaign_status(camp.id, CampaignStatus.COMPLETED)
+    finally:
+        db.close()
+
+    before_bytes = db_path.read_bytes()
+    before_mtime = db_path.stat().st_mtime_ns
+
+    # Markdown --include-facts
+    args_md = _parse_campaign(
+        ["campaign", "report", "camp-facts-rep", "--format", "md", "--include-facts", "--db", str(db_path)],
+        monkeypatch,
+    )
+    assert handle_campaign_command(args_md) == EXIT_OK
+    md_out = capsys.readouterr().out
+    assert "# Campaign Benchmark Report" in md_out
+    assert "# FactStore Findings Report" in md_out
+    assert "## Verified Findings" in md_out
+    assert "## Discovered Hosts & Services" in md_out
+    assert "SMB Signing Disabled" in md_out
+    assert "sk-secretfacttoken1234567890" not in md_out
+    assert db_path.read_bytes() == before_bytes
+    assert db_path.stat().st_mtime_ns == before_mtime
+
+    # JSON --include-facts
+    args_json = _parse_campaign(
+        ["campaign", "report", "camp-facts-rep", "--format", "json", "--include-facts", "--db", str(db_path)],
+        monkeypatch,
+    )
+    assert handle_campaign_command(args_json) == EXIT_OK
+    json_out = capsys.readouterr().out
+    parsed = json.loads(json_out)
+    assert parsed["campaign_id"] == "camp-facts-rep"
+    assert "facts_markdown" in parsed
+    assert "SMB Signing Disabled" in parsed["facts_markdown"]
+    assert "sk-secretfacttoken1234567890" not in json_out
+    assert db_path.read_bytes() == before_bytes
+    assert db_path.stat().st_mtime_ns == before_mtime
+
+    # Case 2: Orchestrator-only DB without FactStore tables
+    orch_only_db = tmp_path / "orch_only.db"
+    db_only = OrchestratorDB(orch_only_db)
+    try:
+        db_only.create_campaign(
+            CampaignSpec(
+                name="Orch Only",
+                objective="No fact tables present.",
+                target_scope=["10.50.0.20"],
+                max_cost_usd=5.0,
+                max_steps=20,
+            ),
+            campaign_id="camp-orch-only",
+        )
+    finally:
+        db_only.close()
+
+    only_bytes = orch_only_db.read_bytes()
+    only_mtime = orch_only_db.stat().st_mtime_ns
+
+    args_only_md = _parse_campaign(
+        ["campaign", "report", "camp-orch-only", "--format", "md", "--include-facts", "--db", str(orch_only_db)],
+        monkeypatch,
+    )
+    assert handle_campaign_command(args_only_md) == EXIT_OK
+    only_md_out = capsys.readouterr().out
+    assert "# FactStore Findings Report" in only_md_out
+    assert "*No facts recorded in FactStore for this database.*" in only_md_out
+    assert orch_only_db.read_bytes() == only_bytes
+    assert orch_only_db.stat().st_mtime_ns == only_mtime
+
+    args_only_json = _parse_campaign(
+        ["campaign", "report", "camp-orch-only", "--format", "json", "--include-facts", "--db", str(orch_only_db)],
+        monkeypatch,
+    )
+    assert handle_campaign_command(args_only_json) == EXIT_OK
+    only_json = json.loads(capsys.readouterr().out)
+    assert only_json["campaign_id"] == "camp-orch-only"
+    assert only_json["facts_markdown"] == ""
+    assert orch_only_db.read_bytes() == only_bytes
+    assert orch_only_db.stat().st_mtime_ns == only_mtime
+
+

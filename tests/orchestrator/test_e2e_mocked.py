@@ -459,11 +459,11 @@ async def test_e2e_scenario_1_happy_path_multiphase(tmp_path: Path) -> None:
         }
         assert all(t.status is TaskStatus.COMPLETED for t in tasks)
 
-        # Strategist never received tools and snapshots stayed <= 2,500 tokens.
+        # Strategist never received tools and snapshots stayed <= 2,100 tokens.
         assert len(llm.strategist_calls) == 5
         for sc in llm.strategist_calls:
             assert sc.tool_names is None
-            assert estimate_tokens(sc.messages[0]["content"]) <= 2500
+            assert estimate_tokens(sc.messages[0]["content"]) <= 2100
 
         # Every worker started with a completely isolated history (no prior task marker leaked).
         first_worker_turns = [c for c in llm.worker_calls if len(c.messages) == 1]

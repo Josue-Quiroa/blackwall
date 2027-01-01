@@ -174,6 +174,8 @@ def test_campaign_run_happy_path_and_max_cost_alias(
 
     assert code == EXIT_OK
     assert "completed" in out.lower()
+    assert "Database" in out
+    assert str(db_path.resolve()) in out
     assert db_path.exists()
     # Ensure recon worker never saw browser/web_search/finish/notes
     worker_tools = set(llm.worker_calls[0].tool_names or [])
@@ -401,6 +403,9 @@ def test_campaign_resume_continues_without_repeating_completed_tasks(
         args, console=console, deps_factory=_make_deps_factory(llm)
     )
     assert code == EXIT_OK
+    resume_out = console.export_text()
+    assert "Database" in resume_out
+    assert str(db_path.resolve()) in resume_out
     assert len(llm.worker_calls) == 1
 
     db = OrchestratorDB(db_path)

@@ -76,6 +76,8 @@ _WORKER_SYSTEM_PROMPT = (
     "`grep_artifact` or `read_artifact_lines` instead of re-running the command.\n"
     "- Persist confirmed hosts, services, credentials, and findings immediately with `record_fact`, "
     "and NEVER repeat vectors listed under `Negative Memory (failed_attempts)`.\n"
+    "- AD anti-lockout: when domain lockout threshold is unknown, NEVER test more than 1-2 passwords "
+    "per user (avoid account lockouts such as KDC_ERR_CLIENT_REVOKED).\n"
     "When done, respond with NO tool calls and a JSON object matching: "
     '{"status": "completed|failed|stuck|interrupted", "summary": "...", '
     '"new_facts_count": 0, "failed_attempts": [], "suggested_next_vectors": [], '

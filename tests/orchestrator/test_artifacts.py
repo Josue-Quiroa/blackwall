@@ -314,6 +314,67 @@ class TestArtifactMiddlewareThresholds:
         assert r_read.offloaded is False and r_read.artifact is None
         assert orch_db.list_artifacts(campaign.id, task_id=task.id) == []
 
+    def test_structured_json_tool_inline_and_oversized_pretty_offload(
+        self,
+        artifact_store: ArtifactStore,
+        middleware: ArtifactMiddleware,
+    ) -> None:
+        # 1. query_facts 1-line valid JSON (~6,000 chars: >3500, <=12000) stays inline
+        items_mid = [{"host": f"10.0.0.{i}", "note": "x" * 60} for i in range(68)]
+        payload_mid = json.dumps(
+            {"entity": "hosts", "count": len(items_mid), "items": items_mid},
+            separators=(",", ":"),
+        )
+        assert "\n" not in payload_mid
+        assert 3500 < len(payload_mid) <= 12000
+        res_mid = middleware.process_output(
+            tool_name="query_facts", arguments={"entity": "hosts"}, output=payload_mid
+        )
+        assert res_mid.offloaded is False
+        assert res_mid.artifact is None
+        assert res_mid.text == payload_mid
+
+        # 2. query_facts 1-line valid JSON (~16,000 chars: >12000) offloads pretty-printed
+        items_big = [{"host": f"10.1.0.{i}", "note": "y" * 80} for i in range(155)]
+        payload_big = json.dumps(
+            {"entity": "hosts", "count": len(items_big), "items": items_big},
+            separators=(",", ":"),
+        )
+        assert "\n" not in payload_big
+        assert len(payload_big) > 12000
+        res_big = middleware.process_output(
+            tool_name="query_facts", arguments={"entity": "hosts"}, output=payload_big
+        )
+        assert res_big.offloaded is True
+        assert res_big.artifact is not None
+        assert res_big.line_count > 10
+        disk_text = (artifact_store.workspace_dir / res_big.artifact.file_path).read_text(
+            encoding="utf-8"
+        )
+        assert "\n" in disk_text
+        assert json.loads(disk_text)["count"] == len(items_big)
+        grep_res = grep_artifact(artifact_store, res_big.artifact.id, "10.1.0.5", fixed_string=True)
+        assert grep_res["ok"] is True
+        assert grep_res["match_count"] >= 1
+        read_res = read_artifact_lines(artifact_store, res_big.artifact.id, 1, 15)
+        assert read_res["ok"] is True
+        assert len(read_res["lines"]) == 15
+
+        # 3. query_facts invalid/non-JSON 1-line text (~6,000 chars) falls back to normal offload
+        bad_json = "NOT_JSON:" + ("Z" * 6000)
+        res_bad = middleware.process_output(
+            tool_name="query_facts", arguments={"entity": "hosts"}, output=bad_json
+        )
+        assert res_bad.offloaded is True
+        assert res_bad.artifact is not None
+
+        # 4. Non-exempt tool (terminal) returning 1-line JSON (~6,000 chars) still offloads
+        res_term = middleware.process_output(
+            tool_name="terminal", arguments={"command": "echo json"}, output=payload_mid
+        )
+        assert res_term.offloaded is True
+        assert res_term.artifact is not None
+
     def test_secret_redaction_default_on_and_configurable_off(
         self,
         orch_db: OrchestratorDB,
