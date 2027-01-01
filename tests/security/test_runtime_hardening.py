@@ -237,7 +237,7 @@ class TestTerminalToolHardening:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_env", ["", "abc", "0", "-5", "99999"])
-    async def test_default_timeout_is_120_and_invalid_env_falls_back(
+    async def test_default_timeout_is_90_and_invalid_env_falls_back(
         self, monkeypatch, bad_env
     ):
         if bad_env:
@@ -251,7 +251,30 @@ class TestTerminalToolHardening:
         )
 
         await terminal({"command": "echo hi"}, fake_runtime)
-        assert fake_runtime.execute_command.call_args.kwargs["timeout"] == 120
+        assert fake_runtime.execute_command.call_args.kwargs["timeout"] == 90
+
+    def test_terminal_schema_documents_argv_only_and_timeout_90(self):
+        from pentestagent.tools.registry import get_tool
+        from pentestagent.tools.terminal import DEFAULT_TERMINAL_TIMEOUT
+
+        assert DEFAULT_TERMINAL_TIMEOUT == 90
+        tool = get_tool("terminal")
+        assert tool is not None
+        assert tool.description == (
+            "Execute a single bounded command directly "
+            "(argv-only in LocalRuntime: no shell pipes, chaining, redirections, "
+            "sudo, or background daemons)."
+        )
+        props = tool.schema.properties or {}
+        assert props["command"]["description"] == (
+            "Single command with arguments (no unquoted pipes '|', "
+            "chaining '; && ||', redirections '>', or literal newlines)."
+        )
+        assert props["timeout"]["description"] == (
+            "Timeout in seconds (default: 90, max: 120 in orchestrated workers; "
+            "override default via PENTESTAGENT_COMMAND_TIMEOUT)."
+        )
+        assert props["timeout"]["default"] == 90
 
     @pytest.mark.asyncio
     async def test_env_timeout_override_and_explicit_arg_precedence(self, monkeypatch):

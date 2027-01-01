@@ -14,6 +14,7 @@ import sys
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Optional
 
@@ -23,7 +24,11 @@ from rich.table import Table
 from pentestagent.config.constants import DEFAULT_MODEL
 from pentestagent.llm.budget import BudgetCircuitBreaker, BudgetLimits
 from pentestagent.store import (
+    CredentialRecord,
     FactStore,
+    FindingRecord,
+    HostRecord,
+    ServiceRecord,
     get_facts_db_path,
     render_facts_markdown,
     set_facts_db_path,
@@ -73,6 +78,49 @@ _TOKEN_FLAG_RE = re.compile(r"(?i)(--token(?:=|\s+))[^\s\"']+")
 _REQUIRED_FACT_TABLES: frozenset[str] = frozenset(
     {"hosts", "services", "credentials", "findings"}
 )
+_SEVERITY_RANK: dict[str, int] = {
+    "critical": 0,
+    "high": 1,
+    "medium": 2,
+    "low": 3,
+    "info": 4,
+}
+
+
+def _resolve_runtime_capabilities(runtime: Any) -> Optional[str]:
+    describe = getattr(runtime, "describe_capabilities", None)
+    if not callable(describe):
+        return None
+    raw = describe()
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime]:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _ts_ge(ts_value: Optional[str], since_iso: str) -> bool:
+    dt_val = _parse_iso_utc(ts_value)
+    dt_since = _parse_iso_utc(since_iso)
+    if dt_val is not None and dt_since is not None:
+        return dt_val >= dt_since
+    return str(ts_value or "") >= since_iso
 
 
 def _redact_multiline(text: str) -> str:
@@ -85,9 +133,21 @@ def _redact_multiline(text: str) -> str:
 class _ReadOnlyFactStore(FactStore):
     """Read-only FactStore adapter that never runs migrations or mutates SQLite."""
 
-    def __init__(self, db_path: Path, *, busy_timeout_ms: int = 5000) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        busy_timeout_ms: int = 5000,
+        since_iso: Optional[str] = None,
+    ) -> None:
         self.db_path = Path(db_path)
         self.busy_timeout_ms = busy_timeout_ms
+        self._since_iso = since_iso
+        self._scoped_loaded = False
+        self._scoped_hosts: list[HostRecord] = []
+        self._scoped_services: list[ServiceRecord] = []
+        self._scoped_credentials: list[CredentialRecord] = []
+        self._scoped_findings: list[FindingRecord] = []
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -107,21 +167,277 @@ class _ReadOnlyFactStore(FactStore):
         finally:
             conn.close()
 
+    def load_scoped_snapshot(self) -> int:
+        """Load campaign-scoped facts read-only; return omitted pre-existing findings count."""
+        if self._since_iso is None:
+            self._scoped_loaded = False
+            return 0
+        since = self._since_iso
+        with self._connect() as conn:
+            finding_rows = conn.execute(
+                """
+                SELECT id, external_ref, title, severity, target, status, verified,
+                       evidence_cmd, evidence_output, source_tool, created_at
+                FROM findings
+                ORDER BY id ASC
+                """
+            ).fetchall()
+            host_rows = conn.execute(
+                """
+                SELECT id, ip_or_host, os, scope_tag, discovered_at
+                FROM hosts
+                ORDER BY id ASC
+                """
+            ).fetchall()
+            service_rows = conn.execute(
+                """
+                SELECT s.id, s.host_id, h.ip_or_host AS host, s.port, s.proto,
+                       s.service, s.version, s.banner
+                FROM services s
+                JOIN hosts h ON h.id = s.host_id
+                ORDER BY h.ip_or_host ASC, s.port ASC, s.proto ASC
+                """
+            ).fetchall()
+            cred_rows = conn.execute(
+                """
+                SELECT id, username, secret_type, secret_ref_or_redacted,
+                       source, valid, discovered_at
+                FROM credentials
+                ORDER BY id ASC
+                """
+            ).fetchall()
 
-def _render_facts_markdown_readonly(db_path: Path) -> str:
-    """Render FactStore Markdown strictly read-only, returning '' if absent."""
-    store = _ReadOnlyFactStore(db_path)
+        all_findings = [
+            FindingRecord(
+                id=int(r["id"]),
+                external_ref=r["external_ref"],
+                title=str(r["title"]),
+                severity=str(r["severity"]),
+                target=str(r["target"]),
+                status=str(r["status"]),
+                verified=bool(int(r["verified"])),
+                evidence_cmd=r["evidence_cmd"],
+                evidence_output=r["evidence_output"],
+                source_tool=r["source_tool"],
+                created_at=str(r["created_at"]),
+            )
+            for r in finding_rows
+        ]
+        scoped_findings = [f for f in all_findings if _ts_ge(f.created_at, since)]
+        scoped_findings.sort(
+            key=lambda f: (
+                _SEVERITY_RANK.get(f.severity, 99),
+                0 if f.verified else 1,
+                f.id,
+            )
+        )
+        omitted_findings = max(0, len(all_findings) - len(scoped_findings))
+        finding_targets = {f.target.strip().lower() for f in scoped_findings}
+
+        all_hosts = [
+            HostRecord(
+                id=int(r["id"]),
+                ip_or_host=str(r["ip_or_host"]),
+                os=r["os"],
+                scope_tag=r["scope_tag"],
+                discovered_at=str(r["discovered_at"]),
+            )
+            for r in host_rows
+        ]
+        scoped_hosts = [
+            h
+            for h in all_hosts
+            if _ts_ge(h.discovered_at, since)
+            or h.ip_or_host.strip().lower() in finding_targets
+        ]
+        included_host_keys = {
+            h.ip_or_host.strip().lower() for h in scoped_hosts
+        } | finding_targets
+
+        all_services = [
+            ServiceRecord(
+                id=int(r["id"]),
+                host_id=int(r["host_id"]),
+                host=str(r["host"]),
+                port=int(r["port"]),
+                proto=str(r["proto"]),
+                service=r["service"],
+                version=r["version"],
+                banner=r["banner"],
+            )
+            for r in service_rows
+        ]
+        scoped_services = [
+            s for s in all_services if s.host.strip().lower() in included_host_keys
+        ]
+
+        all_creds = [
+            CredentialRecord(
+                id=int(r["id"]),
+                username=str(r["username"]),
+                secret_type=str(r["secret_type"]),
+                secret_ref_or_redacted=str(r["secret_ref_or_redacted"]),
+                source=str(r["source"]),
+                valid=None if r["valid"] is None else bool(int(r["valid"])),
+                discovered_at=str(r["discovered_at"]),
+            )
+            for r in cred_rows
+        ]
+        scoped_creds = [c for c in all_creds if _ts_ge(c.discovered_at, since)]
+
+        self._scoped_hosts = scoped_hosts
+        self._scoped_services = scoped_services
+        self._scoped_credentials = scoped_creds
+        self._scoped_findings = scoped_findings
+        self._scoped_loaded = True
+        return omitted_findings
+
+    def has_facts(self) -> bool:
+        if not self._scoped_loaded:
+            return super().has_facts()
+        return bool(
+            self._scoped_hosts
+            or self._scoped_services
+            or self._scoped_credentials
+            or self._scoped_findings
+        )
+
+    def query_hosts(
+        self,
+        *,
+        host: Optional[str] = None,
+        scope_tag: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> list[HostRecord]:
+        if not self._scoped_loaded:
+            return super().query_hosts(host=host, scope_tag=scope_tag, limit=limit)
+        items = self._scoped_hosts
+        if host is not None:
+            key = host.strip().lower()
+            items = [h for h in items if h.ip_or_host.lower() == key]
+        if scope_tag is not None:
+            tag = scope_tag.strip()
+            items = [h for h in items if h.scope_tag == tag]
+        return items[: min(limit, 500)] if limit is not None else list(items[:100])
+
+    def query_services(
+        self,
+        *,
+        host: Optional[str] = None,
+        port: Optional[int] = None,
+        proto: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> list[ServiceRecord]:
+        if not self._scoped_loaded:
+            return super().query_services(
+                host=host, port=port, proto=proto, limit=limit
+            )
+        items = self._scoped_services
+        if host is not None:
+            key = host.strip().lower()
+            items = [s for s in items if s.host.lower() == key]
+        if port is not None:
+            items = [s for s in items if s.port == port]
+        if proto is not None:
+            p = proto.strip().lower()
+            items = [s for s in items if s.proto.lower() == p]
+        return items[: min(limit, 500)] if limit is not None else list(items[:100])
+
+    def query_credentials(
+        self,
+        *,
+        username: Optional[str] = None,
+        secret_type: Optional[str] = None,
+        valid: Optional[bool] = None,
+        source: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> list[CredentialRecord]:
+        if not self._scoped_loaded:
+            return super().query_credentials(
+                username=username,
+                secret_type=secret_type,
+                valid=valid,
+                source=source,
+                limit=limit,
+            )
+        items = self._scoped_credentials
+        if username is not None:
+            u = username.strip()
+            items = [c for c in items if c.username == u]
+        if secret_type is not None:
+            st = secret_type.strip().lower()
+            items = [c for c in items if c.secret_type.lower() == st]
+        if valid is not None:
+            items = [c for c in items if c.valid is valid]
+        if source is not None:
+            src = source.strip()
+            items = [c for c in items if c.source == src]
+        return items[: min(limit, 500)] if limit is not None else list(items[:100])
+
+    def query_findings(
+        self,
+        *,
+        host: Optional[str] = None,
+        target: Optional[str] = None,
+        severity: Optional[str] = None,
+        verified: Optional[bool] = None,
+        external_ref: Optional[str] = None,
+        status: Optional[str] = None,
+        source_tool: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> list[FindingRecord]:
+        if not self._scoped_loaded:
+            return super().query_findings(
+                host=host,
+                target=target,
+                severity=severity,
+                verified=verified,
+                external_ref=external_ref,
+                status=status,
+                source_tool=source_tool,
+                limit=limit,
+            )
+        items = self._scoped_findings
+        eff_target = target if target is not None else host
+        if eff_target is not None:
+            tk = eff_target.strip().lower()
+            items = [f for f in items if f.target.lower() == tk]
+        if severity is not None:
+            sev = severity.strip().lower()
+            items = [f for f in items if f.severity.lower() == sev]
+        if verified is not None:
+            items = [f for f in items if f.verified is verified]
+        if external_ref is not None:
+            ref = external_ref.strip()
+            items = [f for f in items if f.external_ref == ref]
+        if status is not None:
+            stt = status.strip().lower()
+            items = [f for f in items if f.status.lower() == stt]
+        if source_tool is not None:
+            tool = source_tool.strip()
+            items = [f for f in items if f.source_tool == tool]
+        return items[: min(limit, 500)] if limit is not None else list(items[:100])
+
+
+def _render_facts_markdown_readonly(
+    db_path: Path,
+    *,
+    since_iso: Optional[str] = None,
+) -> tuple[str, int]:
+    """Render FactStore Markdown strictly read-only, returning ('', 0) if absent."""
+    store = _ReadOnlyFactStore(db_path, since_iso=since_iso)
     with store._connect() as conn:
         rows = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
         ).fetchall()
     existing_tables = {str(r["name"]) for r in rows}
     if not _REQUIRED_FACT_TABLES.issubset(existing_tables):
-        return ""
+        return "", 0
+    omitted_findings = store.load_scoped_snapshot() if since_iso is not None else 0
     facts_md = render_facts_markdown(store)
     if not facts_md:
-        return ""
-    return _redact_multiline(facts_md)
+        return "", omitted_findings
+    return _redact_multiline(facts_md), omitted_findings
 
 
 def _safe_text(value: Optional[str], *, max_len: int = 240) -> str:
@@ -573,6 +889,16 @@ def register_campaign_subparser(subparsers: Any) -> argparse.ArgumentParser:
         help="Include read-only FactStore Markdown report alongside metrics",
     )
     rep_p.add_argument(
+        "--facts-scope",
+        choices=["campaign", "all"],
+        default="campaign",
+        dest="facts_scope",
+        help=(
+            "FactStore scope when --include-facts is set: "
+            "campaign (default, facts at/after campaign creation) or all"
+        ),
+    )
+    rep_p.add_argument(
         "--db",
         "--facts-db",
         default=None,
@@ -660,8 +986,15 @@ def handle_campaign_run(
 
     async def _execute() -> int:
         set_facts_db_path(db_path)
+        db_existed_before = db_path.exists()
         db = OrchestratorDB(db_path)
         fact_store = FactStore(db_path)
+        if db_existed_before and fact_store.has_facts():
+            out.print(
+                "[yellow]WARNING: Database already contains FactStore facts from "
+                "prior runs. Use a clean --db path per campaign to avoid mixing "
+                "findings across campaigns.[/yellow]"
+            )
         deps: Optional[CampaignRuntimeDeps] = None
         try:
             breaker = _build_breaker(
@@ -677,6 +1010,7 @@ def handle_campaign_run(
                 no_mcp=no_mcp,
                 budget_breaker=breaker,
             )
+            runtime_capabilities = _resolve_runtime_capabilities(deps.runtime)
             store = ArtifactStore(db, workspace_dir)
             sm = TaskStateMachine(db)
             strategist = Strategist(
@@ -705,7 +1039,9 @@ def handle_campaign_run(
                 strategist=strategist,
                 worker_factory=worker_factory,
                 state_machine=sm,
-                snapshot_builder=SnapshotBuilder(db, fact_store),
+                snapshot_builder=SnapshotBuilder(
+                    db, fact_store, runtime_capabilities=runtime_capabilities
+                ),
                 fact_store=fact_store,
                 budget_breaker=breaker,
                 config=RunnerConfig(
@@ -787,6 +1123,7 @@ def handle_campaign_resume(
                 no_mcp=no_mcp,
                 budget_breaker=breaker,
             )
+            runtime_capabilities = _resolve_runtime_capabilities(deps.runtime)
             store = ArtifactStore(db, workspace_dir)
             sm = TaskStateMachine(db)
             strategist = Strategist(
@@ -815,7 +1152,9 @@ def handle_campaign_resume(
                 strategist=strategist,
                 worker_factory=worker_factory,
                 state_machine=sm,
-                snapshot_builder=SnapshotBuilder(db, fact_store),
+                snapshot_builder=SnapshotBuilder(
+                    db, fact_store, runtime_capabilities=runtime_capabilities
+                ),
                 fact_store=fact_store,
                 budget_breaker=breaker,
                 config=RunnerConfig(
@@ -1068,6 +1407,11 @@ def handle_campaign_report(
         err_out.print("[red]Error: --format must be 'md' or 'json'.[/red]")
         return EXIT_INVALID_ARGS
 
+    facts_scope = str(getattr(args, "facts_scope", "campaign") or "campaign").lower()
+    if facts_scope not in ("campaign", "all"):
+        err_out.print("[red]Error: --facts-scope must be 'campaign' or 'all'.[/red]")
+        return EXIT_INVALID_ARGS
+
     db_path = _resolve_db_path(args)
     if not db_path.exists():
         err_out.print(f"[red]Error: Campaign not found: {_safe_text(campaign_id)}[/red]")
@@ -1087,17 +1431,34 @@ def handle_campaign_report(
     )
 
     if bool(getattr(args, "include_facts", False)):
-        facts_md = _render_facts_markdown_readonly(db_path)
+        since_iso = report.created_at if facts_scope == "campaign" else None
+        facts_md, omitted_count = _render_facts_markdown_readonly(
+            db_path, since_iso=since_iso
+        )
         if report_format == "json":
             payload = json.loads(rendered)
             payload["facts_markdown"] = facts_md
+            payload["facts_scope"] = facts_scope
+            payload["preexisting_findings_omitted"] = omitted_count
             rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
         else:
-            facts_section = (
-                facts_md.lstrip()
-                if facts_md.strip()
-                else "*No facts recorded in FactStore for this database.*\n"
+            note = (
+                f"> *Note: `--facts-scope campaign` omitted {omitted_count} "
+                "pre-existing finding(s) recorded before campaign creation; "
+                "pass `--facts-scope all` to include all database facts.*\n\n"
+                if omitted_count > 0
+                else ""
             )
+            if facts_md.strip():
+                facts_section = note + facts_md.lstrip()
+            elif facts_scope == "campaign" and omitted_count > 0:
+                facts_section = (
+                    note + "*No facts recorded in FactStore for this campaign.*\n"
+                )
+            else:
+                facts_section = (
+                    note + "*No facts recorded in FactStore for this database.*\n"
+                )
             rendered = (
                 rendered.rstrip()
                 + "\n\n---\n\n# FactStore Findings Report\n\n"

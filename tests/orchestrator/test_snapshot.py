@@ -576,3 +576,69 @@ def test_snapshot_edge_cases_quotas_truncation_and_artifact_id(
     tiny_snap = tiny_builder.build_strategist_snapshot(created_campaign.id)
     assert tiny_snap.total_tokens <= 20
     assert estimate_tokens(tiny_snap.text) <= 20
+
+
+def test_budget_line_unambiguous_format_and_runtime_capabilities(
+    orch_db: OrchestratorDB,
+    state_machine: TaskStateMachine,
+    tmp_path: Path,
+) -> None:
+    from orchestrator.contracts import CampaignSpec
+
+    campaign = orch_db.create_campaign(
+        CampaignSpec(
+            name="Budget Clarity",
+            objective="Verify unambiguous budget percentage and runtime line",
+            target_scope=["10.10.10.10"],
+            max_cost_usd=3.0,
+            max_steps=400,
+        )
+    )
+    orch_db.record_campaign_usage(campaign.id, delta_steps=12, delta_cost_usd=0.03)
+    task = state_machine.create_task(
+        campaign.id, make_task_spec(host="10.10.10.10", phase=TaskPhase.RECON)
+    )
+    fact_store = _make_fact_store(tmp_path)
+
+    # Without runtime_capabilities -> Runtime: line omitted
+    builder_no_rt = SnapshotBuilder(orch_db, fact_store)
+    snap_no_rt = builder_no_rt.build_strategist_snapshot(campaign.id)
+    assert (
+        "Budget: $0.0300 used / $3.0000 max ($2.9700 remaining, 99.0% left) | "
+        "Steps: 12 used / 400 max (388 remaining)"
+    ) in snap_no_rt.text
+    assert "\nRuntime:" not in snap_no_rt.text
+
+    # With runtime_capabilities (including secret & long text) -> redacted & clipped to 140
+    secret = "sk-proj-SUPERSECRETVALUE9999999999"
+    long_caps = (
+        f"LocalRuntime (non-root, no sudo/raw-sockets/privileged-ports, "
+        f"no background daemons, argv-only) token={secret} " + ("x" * 200)
+    )
+    builder_rt = SnapshotBuilder(
+        orch_db, fact_store, runtime_capabilities=long_caps
+    )
+    strat_snap = builder_rt.build_strategist_snapshot(campaign.id)
+    worker_snap = builder_rt.build_worker_context(campaign.id, task)
+
+    for snap, cap in ((strat_snap, 2100), (worker_snap, 1500)):
+        assert snap.total_tokens <= cap
+        assert secret not in snap.text
+        rt_lines = [line for line in snap.text.splitlines() if line.startswith("Runtime: ")]
+        assert len(rt_lines) == 1
+        rt_value = rt_lines[0][len("Runtime: ") :]
+        assert "LocalRuntime (non-root" in rt_value
+        assert len(rt_value) <= 140
+
+    # Clean simple capabilities string
+    builder_clean = SnapshotBuilder(
+        orch_db,
+        fact_store,
+        runtime_capabilities="DockerRuntime (containerized)",
+    )
+    assert "Runtime: DockerRuntime (containerized)" in builder_clean.build_strategist_snapshot(
+        campaign.id
+    ).text
+    assert "Runtime: DockerRuntime (containerized)" in builder_clean.build_worker_context(
+        campaign.id, task
+    ).text

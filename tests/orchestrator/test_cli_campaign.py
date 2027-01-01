@@ -904,3 +904,179 @@ async def test_build_default_runtime_deps_docker_local_and_mcp_cleanup(
     if deps_local.cleanup is not None:
         await deps_local.cleanup()
 
+
+def test_campaign_run_and_resume_inject_runtime_capabilities_and_warn_reused_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pentestagent.store import FactStore
+
+    class _CapRuntime(_FakeRuntime):
+        def describe_capabilities(self) -> str:
+            return "LocalRuntime (non-root, no sudo/raw-sockets/privileged-ports, no background daemons, argv-only)"
+
+    def _cap_deps_factory(llm: ScriptedLLMProvider):
+        async def _factory(**kwargs: Any) -> CampaignRuntimeDeps:
+            del kwargs
+            return CampaignRuntimeDeps(
+                llm=llm,
+                runtime=_CapRuntime(),
+                available_tools=_default_tools(),
+            )
+
+        return _factory
+
+    # 1. Clean DB -> no reused-DB warning, Runtime: line present in snapshots
+    fresh_db = tmp_path / "fresh_caps.db"
+    llm_fresh = ScriptedLLMProvider(
+        strategist_script=[
+            _resp(
+                json.dumps(
+                    {
+                        "action": "dispatch",
+                        "rationale": "Recon",
+                        "new_tasks": [
+                            _task_spec_json(
+                                host="10.10.10.10",
+                                phase="recon",
+                                profile="recon",
+                                objective="Scan host",
+                            )
+                        ],
+                        "cancel_task_ids": [],
+                        "reprioritize": {},
+                    }
+                )
+            ),
+            _resp(
+                json.dumps(
+                    {
+                        "action": "finish",
+                        "rationale": "Done",
+                        "new_tasks": [],
+                        "cancel_task_ids": [],
+                        "reprioritize": {},
+                    }
+                )
+            ),
+        ],
+        worker_script=[_resp(_worker_done_json("Scanned"))],
+    )
+    c_fresh = _capture_console()
+    args_fresh = _parse_campaign(
+        [
+            "campaign",
+            "run",
+            "--target",
+            "10.10.10.10",
+            "--max-cost",
+            "5.0",
+            "--max-steps",
+            "40",
+            "--db",
+            str(fresh_db),
+            "--pricing-file",
+            _write_pricing_file(tmp_path),
+            "--no-mcp",
+        ],
+        monkeypatch,
+    )
+    assert handle_campaign_command(
+        args_fresh, console=c_fresh, deps_factory=_cap_deps_factory(llm_fresh)
+    ) == EXIT_OK
+    assert "already contains factstore facts" not in c_fresh.export_text().lower()
+    assert "Runtime: LocalRuntime (non-root" in str(llm_fresh.strategist_calls[0].messages)
+    assert "Runtime: LocalRuntime (non-root" in str(llm_fresh.worker_calls[0].messages)
+
+    # 2. Reused DB with existing FactStore facts -> prints yellow warning, still succeeds
+    reused_db = tmp_path / "reused_facts.db"
+    FactStore(reused_db).upsert_host("10.10.10.99", os="Linux")
+    llm_reused = ScriptedLLMProvider(
+        strategist_script=[
+            _resp(
+                json.dumps(
+                    {
+                        "action": "finish",
+                        "rationale": "Done",
+                        "new_tasks": [],
+                        "cancel_task_ids": [],
+                        "reprioritize": {},
+                    }
+                )
+            )
+        ]
+    )
+    c_reused = _capture_console()
+    args_reused = _parse_campaign(
+        [
+            "campaign",
+            "run",
+            "--target",
+            "10.10.10.10",
+            "--max-cost",
+            "5.0",
+            "--max-steps",
+            "40",
+            "--db",
+            str(reused_db),
+            "--pricing-file",
+            _write_pricing_file(tmp_path),
+            "--no-mcp",
+        ],
+        monkeypatch,
+    )
+    assert handle_campaign_command(
+        args_reused, console=c_reused, deps_factory=_cap_deps_factory(llm_reused)
+    ) == EXIT_OK
+    assert "already contains factstore facts" in c_reused.export_text().lower()
+
+    # 3. Resume also injects Runtime: capabilities line
+    db = OrchestratorDB(reused_db)
+    try:
+        camp = db.create_campaign(
+            CampaignSpec(
+                name="Resume Caps",
+                objective="Verify resume runtime line",
+                target_scope=["10.10.10.10"],
+                max_cost_usd=5.0,
+                max_steps=40,
+            )
+        )
+        db.update_campaign_status(camp.id, CampaignStatus.PAUSED)
+        cid = camp.id
+    finally:
+        db.close()
+
+    llm_resume = ScriptedLLMProvider(
+        strategist_script=[
+            _resp(
+                json.dumps(
+                    {
+                        "action": "finish",
+                        "rationale": "Done",
+                        "new_tasks": [],
+                        "cancel_task_ids": [],
+                        "reprioritize": {},
+                    }
+                )
+            )
+        ]
+    )
+    c_resume = _capture_console()
+    args_resume = _parse_campaign(
+        [
+            "campaign",
+            "resume",
+            cid,
+            "--db",
+            str(reused_db),
+            "--pricing-file",
+            _write_pricing_file(tmp_path),
+            "--no-mcp",
+        ],
+        monkeypatch,
+    )
+    assert handle_campaign_command(
+        args_resume, console=c_resume, deps_factory=_cap_deps_factory(llm_resume)
+    ) == EXIT_OK
+    assert "Runtime: LocalRuntime (non-root" in str(llm_resume.strategist_calls[0].messages)
+

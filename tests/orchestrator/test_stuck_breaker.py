@@ -186,10 +186,10 @@ def test_normalize_error_signature_ignores_noise_and_respects_exit_code() -> Non
     assert normalize_error_signature(1, None) == normalize_error_signature(1, "   ")
 
 
-def test_four_consecutive_errors_abort_with_distinct_calls() -> None:
+def test_four_consecutive_errors_warn_then_abort_with_distinct_calls() -> None:
     breaker = StuckBreaker(StuckBreakerConfig(max_steps=15, max_consecutive_errors=4))
 
-    for idx in range(3):
+    for idx in range(2):
         dec = breaker.record_step(
             tool_name="terminal",
             arguments={"command": f"curl http://10.10.10.10/path{idx}"},
@@ -199,6 +199,18 @@ def test_four_consecutive_errors_abort_with_distinct_calls() -> None:
         assert dec.action is StuckAction.CONTINUE
         assert dec.consecutive_errors == idx + 1
         assert dec.error_signature is not None
+
+    dec3 = breaker.record_step(
+        tool_name="terminal",
+        arguments={"command": "curl http://10.10.10.10/path2"},
+        exit_code=1,
+        error_text="Connection refused #2",
+    )
+    assert dec3.action is StuckAction.WARN
+    assert dec3.consecutive_errors == 3
+    assert dec3.system_message is not None
+    assert "3/4" in dec3.system_message
+    assert "1 attempt left" in dec3.system_message.lower()
 
     dec4 = breaker.record_step(
         tool_name="terminal",
@@ -210,6 +222,43 @@ def test_four_consecutive_errors_abort_with_distinct_calls() -> None:
     assert dec4.action is StuckAction.ABORT_STUCK
     assert dec4.consecutive_errors == 4
     assert "consecutive" in dec4.reason.lower()
+
+
+def test_consecutive_error_warn_edge_cases() -> None:
+    # max_consecutive_errors=1 -> immediate abort, no warn
+    b1 = StuckBreaker(StuckBreakerConfig(max_steps=10, max_consecutive_errors=1))
+    d1 = b1.record_step(tool_name="terminal", arguments={"cmd": "a"}, exit_code=1)
+    assert d1.action is StuckAction.ABORT_STUCK
+
+    # max_consecutive_errors=2 -> warn on #1, abort on #2
+    b2 = StuckBreaker(StuckBreakerConfig(max_steps=10, max_consecutive_errors=2))
+    d2_1 = b2.record_step(tool_name="terminal", arguments={"cmd": "a"}, exit_code=1)
+    assert d2_1.action is StuckAction.WARN
+    assert d2_1.system_message is not None and "1/2" in d2_1.system_message
+    d2_2 = b2.record_step(tool_name="terminal", arguments={"cmd": "b"}, exit_code=1)
+    assert d2_2.action is StuckAction.ABORT_STUCK
+
+    # Repeat WARN takes precedence over consecutive-error WARN
+    b_rep = StuckBreaker(StuckBreakerConfig(max_steps=10, max_consecutive_errors=3))
+    b_rep.record_step(tool_name="terminal", arguments={"cmd": "same"}, exit_code=1)
+    d_rep = b_rep.record_step(tool_name="terminal", arguments={"cmd": "same"}, exit_code=1)
+    assert d_rep.action is StuckAction.WARN
+    assert d_rep.system_message is not None
+    assert "repeated an identical" in d_rep.system_message.lower()
+
+    # Error WITH new_facts_count > 0 does not trigger consecutive-error WARN
+    b_facts = StuckBreaker(StuckBreakerConfig(max_steps=10, max_consecutive_errors=4))
+    b_facts.record_step(tool_name="terminal", arguments={"cmd": "f1"}, exit_code=1)
+    b_facts.record_step(tool_name="terminal", arguments={"cmd": "f2"}, exit_code=1)
+    b_facts.record_step(tool_name="terminal", arguments={"cmd": "f3"}, exit_code=1)
+    d_fact_err = b_facts.record_step(
+        tool_name="terminal",
+        arguments={"cmd": "f4"},
+        exit_code=1,
+        new_facts_count=1,
+    )
+    assert d_fact_err.action is StuckAction.CONTINUE
+    assert d_fact_err.consecutive_errors == 3
 
 
 def test_error_with_new_facts_does_not_increment_consecutive_errors() -> None:

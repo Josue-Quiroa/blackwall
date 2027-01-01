@@ -1420,6 +1420,180 @@ def test_worker_system_prompt_documents_step_efficiency_rules() -> None:
     assert "smbclient -L" in _WORKER_SYSTEM_PROMPT
 
 
+def test_worker_system_prompt_documents_calibration_rules() -> None:
+    from orchestrator.worker import _WORKER_SYSTEM_PROMPT
+
+    assert "bash -c" in _WORKER_SYSTEM_PROMPT
+    assert "setsid" in _WORKER_SYSTEM_PROMPT
+    assert "nohup" in _WORKER_SYSTEM_PROMPT
+    assert "newline" in _WORKER_SYSTEM_PROMPT.lower()
+    assert "open" in _WORKER_SYSTEM_PROMPT.lower()
+    assert "filtered" in _WORKER_SYSTEM_PROMPT.lower()
+    assert "closed" in _WORKER_SYSTEM_PROMPT.lower()
+    assert "consolidat" in _WORKER_SYSTEM_PROMPT.lower()
+    assert "--host-timeout 60s" in _WORKER_SYSTEM_PROMPT
+    assert "--version-all" in _WORKER_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_worker_emits_preventive_stuck_warn_on_third_consecutive_error(
+    orch_db: OrchestratorDB,
+    state_machine: TaskStateMachine,
+    created_campaign: CampaignRecord,
+    tmp_path: Path,
+) -> None:
+    store = _make_artifact_store(orch_db, tmp_path)
+    task = state_machine.create_task(
+        created_campaign.id, make_task_spec(max_steps=8, max_cost_usd=5.0)
+    )
+
+    async def _fail(args: dict[str, Any], runtime: Any) -> str:
+        del args, runtime
+        return "Exit Code: 1\nbad flag"
+
+    llm = _ScriptedLLM(
+        [
+            *[
+                LLMResponse(
+                    content="",
+                    tool_calls=[_tc(f"e{i}", "terminal", {"command": f"badcmd {i}"})],
+                    usage=_usage(10, 0),
+                    model="test-model",
+                )
+                for i in range(4)
+            ],
+            RuntimeError("skip closing llm"),
+        ]
+    )
+    worker = EphemeralWorker(
+        db=orch_db,
+        state_machine=state_machine,
+        llm=llm,
+        runtime=_FakeRuntime(),
+        tools=[_make_tool("terminal", _fail)],
+        artifact_store=store,
+        scope=["10.10.10.10"],
+    )
+
+    res = await worker.run(task)
+    assert res.status is WorkerStatus.STUCK
+
+    fourth_call_msgs = llm.calls[3]["messages"]
+    assert any(
+        m.get("role") == "system" and "3/4" in str(m.get("content", ""))
+        for m in fourth_call_msgs
+    )
+
+    warn_events = [
+        e
+        for e in orch_db.list_task_events(created_campaign.id, task_id=task.id)
+        if e.event_type == "stuck_warn"
+    ]
+    assert len(warn_events) == 1
+    assert warn_events[0].payload.get("consecutive_errors") == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_timeout_sec", "input_args", "expected_arg_timeout", "expected_exec_timeout"),
+    [
+        (120, {"command": "nmap 10.10.10.10", "timeout": 300}, 120, 125),
+        (120, {"command": "nmap 10.10.10.10"}, 90, 95),
+        (120, {"command": "nmap 10.10.10.10", "timeout": 30}, 30, 35),
+        (60, {"command": "nmap 10.10.10.10"}, 60, 65),
+    ],
+)
+async def test_worker_clamps_terminal_timeout_and_adds_cleanup_margin(
+    orch_db: OrchestratorDB,
+    state_machine: TaskStateMachine,
+    created_campaign: CampaignRecord,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_timeout_sec: int,
+    input_args: dict[str, Any],
+    expected_arg_timeout: int,
+    expected_exec_timeout: int,
+) -> None:
+    from pentestagent.tools.executor import ExecutionResult, ToolExecutor
+
+    store = _make_artifact_store(orch_db, tmp_path)
+    task = state_machine.create_task(
+        created_campaign.id, make_task_spec(max_steps=5, max_cost_usd=5.0)
+    )
+    captured: list[tuple[dict[str, Any], Any]] = []
+    orig_execute = ToolExecutor.execute
+
+    async def _spy_execute(self, tool, arguments, timeout=None):
+        if tool.name == "terminal":
+            captured.append((dict(arguments), timeout))
+            return ExecutionResult(
+                tool_name="terminal",
+                arguments=arguments,
+                result="Exit Code: 0\nok",
+                success=True,
+            )
+        return await orig_execute(self, tool, arguments, timeout=timeout)
+
+    monkeypatch.setattr(ToolExecutor, "execute", _spy_execute)
+
+    async def _noop(args: dict[str, Any], runtime: Any) -> str:
+        del args, runtime
+        return "Exit Code: 0\nok"
+
+    llm = _ScriptedLLM(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[_tc("t1", "terminal", dict(input_args))],
+                usage=_usage(10, 0),
+                model="test-model",
+            ),
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "status": "completed",
+                        "summary": "done",
+                        "new_facts_count": 0,
+                        "failed_attempts": [],
+                        "suggested_next_vectors": [],
+                        "steps_used": 2,
+                        "cost_used_usd": 0.0,
+                    }
+                ),
+                tool_calls=None,
+                usage=_usage(10, 0),
+                model="test-model",
+            ),
+        ]
+    )
+    worker = EphemeralWorker(
+        db=orch_db,
+        state_machine=state_machine,
+        llm=llm,
+        runtime=_FakeRuntime(),
+        tools=[_make_tool("terminal", _noop)],
+        artifact_store=store,
+        scope=["10.10.10.10"],
+        config=WorkerConfig(tool_timeout_sec=tool_timeout_sec),
+    )
+
+    res = await worker.run(task)
+    assert res.status is WorkerStatus.COMPLETED
+    assert len(captured) == 1
+    passed_args, passed_timeout = captured[0]
+    assert passed_args["timeout"] == expected_arg_timeout
+    assert passed_timeout == expected_exec_timeout
+    # Original logged technique must not have been mutated to inject timeout
+    tool_events = [
+        e
+        for e in orch_db.list_task_events(created_campaign.id, task_id=task.id)
+        if e.event_type == "tool_executed"
+    ]
+    assert len(tool_events) == 1
+    logged_tech = json.loads(tool_events[0].payload["technique"])
+    assert logged_tech == input_args
+
+
 @pytest.mark.asyncio
 async def test_llm_generate_respects_count_step_flag() -> None:
     from types import SimpleNamespace

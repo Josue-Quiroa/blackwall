@@ -1062,28 +1062,35 @@ def test_cli_campaign_report_include_facts_readonly(
 ) -> None:
     from pentestagent.store import FactStore
 
-    # Case 1: Populated FactStore + OrchestratorDB in same file
+    # Case 1: Populated FactStore + OrchestratorDB with BOTH pre-existing and campaign facts
     db_path = tmp_path / "report_facts.db"
     facts = FactStore(db_path)
     facts.upsert_host("10.50.0.10", os="Windows Server 2022", scope_tag="in_scope")
     facts.upsert_service("10.50.0.10", 445, proto="tcp", service="smb", version="SMBv3")
     facts.upsert_credential(
-        username="svc_lab",
+        username="legacy_user",
         secret_type="password",
-        secret_ref_or_redacted="sk-secretfacttoken1234567890",
-        source="kerberoast",
-        valid=True,
+        secret_ref_or_redacted="[REDACTED:password]",
+        source="old-run",
+        valid=False,
     )
     facts.upsert_finding(
-        title="SMB Signing Disabled",
-        severity="high",
+        title="Legacy Finding Before Campaign",
+        severity="medium",
         target="10.50.0.10",
         status="confirmed",
         verified=True,
-        evidence_cmd="nxc smb 10.50.0.10",
-        evidence_output="signing:False",
-        source_tool="netexec",
+        evidence_cmd="old-check 10.50.0.10",
+        evidence_output="old-output",
+        source_tool="oldtool",
     )
+
+    # Backdate pre-existing records cleanly before campaign.created_at
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("UPDATE hosts SET discovered_at = '2025-01-01T00:00:00+00:00'")
+        conn.execute("UPDATE credentials SET discovered_at = '2025-01-01T00:00:00+00:00'")
+        conn.execute("UPDATE findings SET created_at = '2025-01-01T00:00:00+00:00'")
+        conn.commit()
 
     db = OrchestratorDB(db_path)
     try:
@@ -1092,7 +1099,7 @@ def test_cli_campaign_report_include_facts_readonly(
             CampaignSpec(
                 name="Facts Report Lab",
                 objective="Verify --include-facts output and strict read-only safety.",
-                target_scope=["10.50.0.10"],
+                target_scope=["10.50.0.10", "10.50.0.11"],
                 max_cost_usd=10.0,
                 max_steps=50,
             ),
@@ -1104,16 +1111,51 @@ def test_cli_campaign_report_include_facts_readonly(
             task_id="t1",
         )
         sm.transition_task(t1.id, TaskStatus.RUNNING, reason="start")
-        sm.transition_task(t1.id, TaskStatus.COMPLETED, reason="done", delta_steps=1, delta_cost_usd=0.05)
+        sm.transition_task(
+            t1.id, TaskStatus.COMPLETED, reason="done", delta_steps=1, delta_cost_usd=0.05
+        )
         db.record_campaign_usage(camp.id, delta_steps=1, delta_cost_usd=0.05)
         db.update_campaign_status(camp.id, CampaignStatus.COMPLETED)
     finally:
         db.close()
 
+    # Campaign-scoped facts added AFTER campaign creation:
+    # - new finding on PRE-EXISTING host 10.50.0.10 (host + its 445/tcp service MUST appear)
+    # - new host/service/cred/finding on 10.50.0.11
+    facts.upsert_finding(
+        title="SMB Signing Disabled",
+        severity="high",
+        target="10.50.0.10",
+        status="confirmed",
+        verified=True,
+        evidence_cmd="nxc smb 10.50.0.10",
+        evidence_output="signing:False",
+        source_tool="netexec",
+    )
+    facts.upsert_host("10.50.0.11", os="Linux", scope_tag="in_scope")
+    facts.upsert_service("10.50.0.11", 80, proto="tcp", service="http", version="nginx")
+    facts.upsert_credential(
+        username="svc_lab",
+        secret_type="password",
+        secret_ref_or_redacted="sk-secretfacttoken1234567890",
+        source="kerberoast",
+        valid=True,
+    )
+    facts.upsert_finding(
+        title="Exposed Admin Panel",
+        severity="high",
+        target="10.50.0.11",
+        status="confirmed",
+        verified=True,
+        evidence_cmd="curl http://10.50.0.11/admin",
+        evidence_output="200 OK",
+        source_tool="curl",
+    )
+
     before_bytes = db_path.read_bytes()
     before_mtime = db_path.stat().st_mtime_ns
 
-    # Markdown --include-facts
+    # Default --facts-scope campaign (Markdown)
     args_md = _parse_campaign(
         ["campaign", "report", "camp-facts-rep", "--format", "md", "--include-facts", "--db", str(db_path)],
         monkeypatch,
@@ -1125,26 +1167,137 @@ def test_cli_campaign_report_include_facts_readonly(
     assert "## Verified Findings" in md_out
     assert "## Discovered Hosts & Services" in md_out
     assert "SMB Signing Disabled" in md_out
+    assert "Exposed Admin Panel" in md_out
+    assert "10.50.0.10" in md_out
+    assert "445/tcp" in md_out
+    assert "10.50.0.11" in md_out
+    assert "svc_lab" in md_out
+    assert "Legacy Finding Before Campaign" not in md_out
+    assert "legacy_user" not in md_out
+    assert "omitted 1 pre-existing finding" in md_out
     assert "sk-secretfacttoken1234567890" not in md_out
     assert db_path.read_bytes() == before_bytes
     assert db_path.stat().st_mtime_ns == before_mtime
 
-    # JSON --include-facts
+    # Explicit --facts-scope campaign (JSON)
     args_json = _parse_campaign(
-        ["campaign", "report", "camp-facts-rep", "--format", "json", "--include-facts", "--db", str(db_path)],
+        [
+            "campaign",
+            "report",
+            "camp-facts-rep",
+            "--format",
+            "json",
+            "--include-facts",
+            "--facts-scope",
+            "campaign",
+            "--db",
+            str(db_path),
+        ],
         monkeypatch,
     )
     assert handle_campaign_command(args_json) == EXIT_OK
     json_out = capsys.readouterr().out
     parsed = json.loads(json_out)
     assert parsed["campaign_id"] == "camp-facts-rep"
-    assert "facts_markdown" in parsed
+    assert parsed["facts_scope"] == "campaign"
+    assert parsed["preexisting_findings_omitted"] == 1
     assert "SMB Signing Disabled" in parsed["facts_markdown"]
+    assert "Legacy Finding Before Campaign" not in parsed["facts_markdown"]
     assert "sk-secretfacttoken1234567890" not in json_out
     assert db_path.read_bytes() == before_bytes
     assert db_path.stat().st_mtime_ns == before_mtime
 
-    # Case 2: Orchestrator-only DB without FactStore tables
+    # Explicit --facts-scope all (Markdown & JSON)
+    args_all_md = _parse_campaign(
+        [
+            "campaign",
+            "report",
+            "camp-facts-rep",
+            "--format",
+            "md",
+            "--include-facts",
+            "--facts-scope",
+            "all",
+            "--db",
+            str(db_path),
+        ],
+        monkeypatch,
+    )
+    assert handle_campaign_command(args_all_md) == EXIT_OK
+    all_md_out = capsys.readouterr().out
+    assert "SMB Signing Disabled" in all_md_out
+    assert "Legacy Finding Before Campaign" in all_md_out
+    assert "legacy_user" in all_md_out
+    assert "omitted" not in all_md_out.lower()
+    assert db_path.read_bytes() == before_bytes
+    assert db_path.stat().st_mtime_ns == before_mtime
+
+    args_all_json = _parse_campaign(
+        [
+            "campaign",
+            "report",
+            "camp-facts-rep",
+            "--format",
+            "json",
+            "--include-facts",
+            "--facts-scope",
+            "all",
+            "--db",
+            str(db_path),
+        ],
+        monkeypatch,
+    )
+    assert handle_campaign_command(args_all_json) == EXIT_OK
+    parsed_all = json.loads(capsys.readouterr().out)
+    assert parsed_all["facts_scope"] == "all"
+    assert parsed_all["preexisting_findings_omitted"] == 0
+    assert "Legacy Finding Before Campaign" in parsed_all["facts_markdown"]
+    assert "SMB Signing Disabled" in parsed_all["facts_markdown"]
+    assert db_path.read_bytes() == before_bytes
+    assert db_path.stat().st_mtime_ns == before_mtime
+
+    # Case 2: All findings are pre-existing (0 campaign facts)
+    legacy_only_db = tmp_path / "legacy_only.db"
+    legacy_facts = FactStore(legacy_only_db)
+    legacy_facts.upsert_finding(
+        title="Only Old Finding",
+        severity="low",
+        target="10.50.0.30",
+        verified=True,
+        evidence_cmd="old",
+        evidence_output="old",
+    )
+    with sqlite3.connect(str(legacy_only_db)) as conn:
+        conn.execute("UPDATE findings SET created_at = '2024-01-01T00:00:00+00:00'")
+        conn.commit()
+    db_leg = OrchestratorDB(legacy_only_db)
+    try:
+        db_leg.create_campaign(
+            CampaignSpec(
+                name="Legacy Only Camp",
+                objective="Verify empty campaign facts with omitted note.",
+                target_scope=["10.50.0.30"],
+                max_cost_usd=5.0,
+                max_steps=20,
+            ),
+            campaign_id="camp-legacy-only",
+        )
+    finally:
+        db_leg.close()
+    leg_bytes = legacy_only_db.read_bytes()
+    leg_mtime = legacy_only_db.stat().st_mtime_ns
+    args_leg_md = _parse_campaign(
+        ["campaign", "report", "camp-legacy-only", "--format", "md", "--include-facts", "--db", str(legacy_only_db)],
+        monkeypatch,
+    )
+    assert handle_campaign_command(args_leg_md) == EXIT_OK
+    leg_md_out = capsys.readouterr().out
+    assert "omitted 1 pre-existing finding" in leg_md_out
+    assert "*No facts recorded in FactStore for this campaign.*" in leg_md_out
+    assert legacy_only_db.read_bytes() == leg_bytes
+    assert legacy_only_db.stat().st_mtime_ns == leg_mtime
+
+    # Case 3: Orchestrator-only DB without FactStore tables
     orch_only_db = tmp_path / "orch_only.db"
     db_only = OrchestratorDB(orch_only_db)
     try:
@@ -1183,6 +1336,8 @@ def test_cli_campaign_report_include_facts_readonly(
     only_json = json.loads(capsys.readouterr().out)
     assert only_json["campaign_id"] == "camp-orch-only"
     assert only_json["facts_markdown"] == ""
+    assert only_json["facts_scope"] == "campaign"
+    assert only_json["preexisting_findings_omitted"] == 0
     assert orch_only_db.read_bytes() == only_bytes
     assert orch_only_db.stat().st_mtime_ns == only_mtime
 

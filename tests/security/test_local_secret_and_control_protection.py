@@ -145,6 +145,16 @@ class TestLocalRuntimeDisallowedCommands:
             'powershell -Command "sudo id"',
             'bash -c "apt-get install -y nmap"',
             'sh -c "pip install requests"',
+            "setsid sleep 60",
+            "nohup sleep 60",
+            "env FOO=1 nohup sleep 60",
+            "disown",
+            "screen -dmS s1 sleep 60",
+            "tmux new -d sleep 60",
+            "bash -lc 'setsid nohup python3 -m http.server 8000 >/dev/null 2>&1 &'",
+            'bash -c "sleep 60 &"',
+            'sh -c "nc -lvnp 4444 >/tmp/out 2>&1 &"',
+            'bash -c "sleep 60; disown"',
         ],
     )
     async def test_blocks_privilege_escalation_and_package_installers(
@@ -164,6 +174,24 @@ class TestLocalRuntimeDisallowedCommands:
         assert exec_spy.call_count == 0
 
     @pytest.mark.asyncio
+    async def test_rejects_literal_newlines_with_actionable_single_line_message(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        exec_spy = AsyncMock(
+            side_effect=AssertionError("subprocess must not run for multiline command")
+        )
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_spy)
+
+        runtime = LocalRuntime(allow_unsafe_local=True)
+        result = await runtime.execute_command('python3 -c "import os\nprint(1)"')
+
+        assert result.exit_code == -1
+        assert result.success is False
+        assert "single-line" in result.stderr.lower()
+        assert "';'" in result.stderr
+        assert exec_spy.call_count == 0
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "cmd",
         [
@@ -171,6 +199,9 @@ class TestLocalRuntimeDisallowedCommands:
             "timeout 15 openssl s_client -connect 127.0.0.1:636 -brief",
             'python3 -c "print(123)"',
             'bash -c "echo hello"',
+            'bash -c "echo a && echo b"',
+            'bash -c "echo ok 2>&1"',
+            'bash -c "curl \'http://127.0.0.1/?a=1&b=2\'"',
         ],
     )
     async def test_allows_wrapped_non_mutating_commands(

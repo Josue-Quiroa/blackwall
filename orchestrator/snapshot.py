@@ -294,11 +294,13 @@ class SnapshotBuilder:
         *,
         strategist_quotas: Optional[SnapshotQuotas] = None,
         worker_quotas: Optional[SnapshotQuotas] = None,
+        runtime_capabilities: Optional[str] = None,
     ) -> None:
         self.db = db
         self.fact_store = fact_store
         self.strategist_quotas = strategist_quotas or STRATEGIST_QUOTAS
         self.worker_quotas = worker_quotas or WORKER_QUOTAS
+        self.runtime_capabilities = runtime_capabilities
 
     def _compute_effective_budgets(
         self, quotas: SnapshotQuotas
@@ -336,14 +338,17 @@ class SnapshotBuilder:
         status: str,
         objective: str,
         scope: Sequence[str],
+        cost_used: float,
         cost_remaining: float,
         max_cost: float,
+        steps_used: int,
         steps_remaining: int,
         max_steps: int,
         planner_cycle: Optional[int],
         max_planner_cycles: Optional[int],
         max_tokens: int,
         focus_host: Optional[str] = None,
+        runtime_capabilities: Optional[str] = None,
     ) -> str:
         header = "## Objective & Budget"
         cycle_part = ""
@@ -358,12 +363,23 @@ class SnapshotBuilder:
             f"Campaign: {campaign_id} ({_clean_line(name, max_chars=60)}) | "
             f"Status: {status}{cycle_part}{focus_part}"
         )
+        pct_left = (
+            min(100.0, max(0.0, (cost_remaining / max_cost) * 100.0))
+            if max_cost > 0
+            else 0.0
+        )
         budget_line = (
-            f"Remaining Budget: ${cost_remaining:.4f}/${max_cost:.4f} | "
-            f"Remaining Steps: {steps_remaining}/{max_steps}"
+            f"Budget: ${cost_used:.4f} used / ${max_cost:.4f} max "
+            f"(${cost_remaining:.4f} remaining, {pct_left:.1f}% left) | "
+            f"Steps: {steps_used} used / {max_steps} max ({steps_remaining} remaining)"
         )
         scope_line = f"Scope: {sorted_scope}"
-        base = "\n".join([header, meta_line, budget_line, scope_line])
+        base_lines = [header, meta_line, budget_line, scope_line]
+        if runtime_capabilities:
+            cleaned_rt = _clean_line(runtime_capabilities, max_chars=140)
+            if cleaned_rt:
+                base_lines.append(f"Runtime: {cleaned_rt}")
+        base = "\n".join(base_lines)
         obj_prefix = "Objective: "
         base_tokens = estimate_tokens(base + "\n" + obj_prefix)
         if base_tokens >= max_tokens:
@@ -618,14 +634,17 @@ class SnapshotBuilder:
             status=campaign.status.value,
             objective=campaign.objective,
             scope=campaign.target_scope,
+            cost_used=campaign.cost_used_usd,
             cost_remaining=cost_remaining,
             max_cost=campaign.max_cost_usd,
+            steps_used=campaign.steps_used,
             steps_remaining=steps_remaining,
             max_steps=campaign.max_steps,
             planner_cycle=planner_cycle,
             max_planner_cycles=max_planner_cycles,
             max_tokens=obj_b,
             focus_host=focus_host,
+            runtime_capabilities=self.runtime_capabilities,
         )
 
         fact_entries, total_facts = self._collect_ranked_facts(focus_host=focus_host)

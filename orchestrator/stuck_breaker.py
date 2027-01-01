@@ -377,6 +377,36 @@ class StuckBreaker:
             )
 
         if (
+            is_error
+            and safe_new_facts == 0
+            and cfg.max_consecutive_errors >= 2
+            and self._consecutive_errors == cfg.max_consecutive_errors - 1
+        ):
+            reason = (
+                f"Reached {self._consecutive_errors}/{cfg.max_consecutive_errors} "
+                "consecutive tool errors without new facts"
+            )
+            directive = (
+                f"[STUCK_WARNING] You have {self._consecutive_errors}/"
+                f"{cfg.max_consecutive_errors} consecutive tool errors without new "
+                "facts (1 attempt left before aborting as STUCK). Avoid shell "
+                "operators, privileged commands, background daemons, or broken "
+                "flags; change your approach immediately or finish cleanly with "
+                "your final JSON."
+            )
+            return StuckDecision(
+                action=StuckAction.WARN,
+                reason=reason,
+                system_message=directive,
+                call_signature=call_sig,
+                error_signature=error_sig,
+                repeat_count=repeat_count,
+                consecutive_errors=self._consecutive_errors,
+                step_number=effective_step,
+                has_evidence_progress=self._has_evidence_progress,
+            )
+
+        if (
             not self._has_evidence_progress
             and self._pivots_issued < cfg.max_pivots
             and effective_step >= self._pivot_step

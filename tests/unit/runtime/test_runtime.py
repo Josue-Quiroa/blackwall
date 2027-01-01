@@ -234,3 +234,31 @@ class TestLocalRuntimeExecuteCommand:
         )
         assert "\033[" not in result.stdout
         await runtime.stop()
+
+
+class TestDescribeCapabilities:
+    def test_local_runtime_non_root_capabilities(self, monkeypatch):
+        import os
+
+        monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+        caps = LocalRuntime().describe_capabilities()
+        assert "LocalRuntime" in caps
+        assert "non-root" in caps
+        assert "no background daemons" in caps
+        assert "argv-only" in caps
+        assert "\\" not in caps
+
+    def test_local_runtime_root_capabilities(self, monkeypatch):
+        import os
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+        caps = LocalRuntime().describe_capabilities()
+        assert "LocalRuntime" in caps
+        assert "(root," in caps
+        assert "no background daemons" in caps
+        assert "argv-only" in caps
+
+    def test_docker_runtime_capabilities(self):
+        from pentestagent.runtime.docker_runtime import DockerRuntime
+
+        assert DockerRuntime().describe_capabilities() == "DockerRuntime (containerized)"

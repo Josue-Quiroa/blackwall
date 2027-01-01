@@ -727,7 +727,11 @@ def test_strategist_system_prompt_documents_operational_and_safety_rules() -> No
     assert "duplicate" in _STRATEGIST_SYSTEM_PROMPT.lower()
     assert "## Tasks" in _STRATEGIST_SYSTEM_PROMPT
     assert "8..12" in _STRATEGIST_SYSTEM_PROMPT
-    # estimate_tokens counts punctuation chars individually; keep prompt + 2100 snapshot well under 3500.
-    assert estimate_tokens(_STRATEGIST_SYSTEM_PROMPT) <= 780
+    assert "Runtime:" in _STRATEGIST_SYSTEM_PROMPT
+    assert "[VERIFIED]" in _STRATEGIST_SYSTEM_PROMPT
+    assert "verify" in _STRATEGIST_SYSTEM_PROMPT.lower()
+    assert "Budget:" in _STRATEGIST_SYSTEM_PROMPT
+    assert "20%" in _STRATEGIST_SYSTEM_PROMPT
+    assert estimate_tokens(_STRATEGIST_SYSTEM_PROMPT) <= 850
 
 

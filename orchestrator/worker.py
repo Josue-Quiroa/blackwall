@@ -70,13 +70,17 @@ _WORKER_SYSTEM_PROMPT = (
     "Runtime rules:\n"
     "- `terminal` executes a single direct command with NO shell (argv only): NEVER use pipes (`|`), "
     "chaining (`;`, `&&`, `||`), redirections (`>`, `<`, `2>/dev/null`, `2>&1`), `sudo`/`su`/`pkexec`, "
-    "or package installers (`pip`, `apt`, `dpkg`, `npm`).\n"
+    "package installers (`pip`, `apt`, `dpkg`, `npm`), `bash -c`, `setsid`, `nohup`, background daemons, "
+    "or literal newlines in `python3 -c` (use single-line `;`).\n"
+    "- For `nmap`, use `--host-timeout 60s` and avoid `--version-all`.\n"
     "- Do NOT run multi-binary `which a b c` checks (exits 1 if any binary is missing) or tool-hunting (`ls /usr/bin`, `find /`); "
     "invoke the tool directly (prefer `netexec smb` over `smbclient -L`).\n"
     "- If output is offloaded (`[artifact_offloaded] artifact_id=...`), inspect it with "
     "`grep_artifact` or `read_artifact_lines` instead of re-running the command.\n"
-    "- Batch confirmed hosts/services/credentials/findings in `record_fact` (`entity=\"host\"` with `services=[...]` or batch `records`), "
-    "return final JSON immediately once acceptance criteria are met, "
+    "- Batch confirmed hosts/services/credentials/findings in `record_fact` (`entity=\"host\"` with `services=[...]` or batch `records`). "
+    "Record ONLY confirmed `open` ports in `entity=\"service\"` (NEVER `filtered` or `closed`). "
+    "Consolidate repetitive findings on the same vector/endpoint (e.g., IDs `1..12`) into 1 consolidated finding. "
+    "Return final JSON immediately once acceptance criteria are met, "
     "and NEVER repeat vectors listed under `Negative Memory (failed_attempts)`.\n"
     "- AD anti-lockout: when domain lockout threshold is unknown, NEVER test more than 1-2 passwords "
     "per user (avoid account lockouts such as KDC_ERR_CLIENT_REVOKED).\n"
@@ -1261,7 +1265,33 @@ class EphemeralWorker:
                     exec_success = False
                     tool_exception = True
                 else:
-                    exec_res = await executor.execute(tool, arguments)
+                    exec_args = arguments
+                    exec_timeout: Optional[int] = None
+                    if tool_name == "terminal":
+                        raw_req = (
+                            arguments.get("timeout")
+                            if isinstance(arguments, dict)
+                            else None
+                        )
+                        if (
+                            isinstance(raw_req, int)
+                            and not isinstance(raw_req, bool)
+                            and raw_req >= 1
+                        ):
+                            req_timeout = raw_req
+                        else:
+                            req_timeout = 90
+                        effective_timeout = min(
+                            req_timeout, self.config.tool_timeout_sec
+                        )
+                        exec_args = (
+                            dict(arguments) if isinstance(arguments, dict) else {}
+                        )
+                        exec_args["timeout"] = effective_timeout
+                        exec_timeout = effective_timeout + 5
+                    exec_res = await executor.execute(
+                        tool, exec_args, timeout=exec_timeout
+                    )
                     exec_success = exec_res.success
                     tool_exception = not exec_res.success
                     raw_output = (
@@ -1403,6 +1433,7 @@ class EphemeralWorker:
                             {
                                 "tool_name": tool_name,
                                 "repeat_count": decision.repeat_count,
+                                "consecutive_errors": decision.consecutive_errors,
                                 "step_number": run_steps,
                             }
                         ),
