@@ -214,8 +214,8 @@ def test_strategist_snapshot_hard_cap_2100_with_500_facts_and_200_failures(
     assert total_facts == 500
 
     assert STRATEGIST_QUOTAS.max_total_tokens == 2100
-    assert STRATEGIST_QUOTAS.objective_budget_tokens == 180
-    assert STRATEGIST_QUOTAS.facts_tokens == 950
+    assert STRATEGIST_QUOTAS.objective_budget_tokens == 220
+    assert STRATEGIST_QUOTAS.facts_tokens == 910
     assert STRATEGIST_QUOTAS.tasks_tokens == 470
     assert STRATEGIST_QUOTAS.failed_attempts_tokens == 500
     assert (
@@ -609,11 +609,12 @@ def test_budget_line_unambiguous_format_and_runtime_capabilities(
     ) in snap_no_rt.text
     assert "\nRuntime:" not in snap_no_rt.text
 
-    # With runtime_capabilities (including secret & long text) -> redacted & clipped to 140
+    # With runtime_capabilities (including secret & long text) -> redacted & clipped to 300
     secret = "sk-proj-SUPERSECRETVALUE9999999999"
+    tool_inv = "Tools: nmap, netexec, curl, smbclient(impacket), python3 | Missing: rpcclient, ldapsearch, kerbrute, smbmap"
     long_caps = (
         f"LocalRuntime (non-root, no sudo/raw-sockets/privileged-ports, "
-        f"no background daemons, argv-only) token={secret} " + ("x" * 200)
+        f"no background daemons, argv-only) | {tool_inv} token={secret} " + ("x" * 200)
     )
     builder_rt = SnapshotBuilder(
         orch_db, fact_store, runtime_capabilities=long_caps
@@ -628,7 +629,8 @@ def test_budget_line_unambiguous_format_and_runtime_capabilities(
         assert len(rt_lines) == 1
         rt_value = rt_lines[0][len("Runtime: ") :]
         assert "LocalRuntime (non-root" in rt_value
-        assert len(rt_value) <= 140
+        assert "Missing: rpcclient" in rt_value
+        assert len(rt_value) <= 300
 
     # Clean simple capabilities string
     builder_clean = SnapshotBuilder(
@@ -642,3 +644,55 @@ def test_budget_line_unambiguous_format_and_runtime_capabilities(
     assert "Runtime: DockerRuntime (containerized)" in builder_clean.build_worker_context(
         campaign.id, task
     ).text
+
+
+def test_strategist_tasks_section_balances_pending_and_recent_with_queue_summary(
+    orch_db: OrchestratorDB,
+    state_machine: TaskStateMachine,
+    created_campaign: CampaignRecord,
+    tmp_path: Path,
+) -> None:
+    fact_store = _make_fact_store(tmp_path)
+    for idx in range(20):
+        state_machine.create_task(
+            created_campaign.id,
+            make_task_spec(
+                host=f"10.10.10.{idx + 1}",
+                phase=TaskPhase.ENUM,
+                priority=90 - idx,
+                objective=f"Pending enum task number {idx} on target host",
+            ),
+            task_id=f"task-pend-{idx:02d}",
+        )
+    recent_specs = [
+        ("task-rec-comp", TaskStatus.COMPLETED),
+        ("task-rec-fail", TaskStatus.FAILED),
+        ("task-rec-stuck", TaskStatus.STUCK),
+    ]
+    for tid, target_status in recent_specs:
+        t = state_machine.create_task(
+            created_campaign.id,
+            make_task_spec(
+                host="10.10.20.1",
+                phase=TaskPhase.RECON,
+                priority=50,
+                objective=f"Recent finished task {tid}",
+            ),
+            task_id=tid,
+        )
+        state_machine.transition_task(t.id, TaskStatus.RUNNING, reason="run")
+        state_machine.transition_task(
+            t.id, target_status, reason="done", result_summary=f"Summary {tid}"
+        )
+
+    builder = SnapshotBuilder(orch_db, fact_store)
+    snap = builder.build_strategist_snapshot(created_campaign.id, planner_cycle=5)
+    assert snap.total_tokens <= 2100
+    assert (
+        "Queue: active=0 pending=20 completed=1 failed=1 stuck=1 cancelled=0"
+        in snap.text
+    )
+    assert "task-pend-00" in snap.text
+    assert "task-rec-comp" in snap.text
+    assert "task-rec-fail" in snap.text
+    assert "task-rec-stuck" in snap.text

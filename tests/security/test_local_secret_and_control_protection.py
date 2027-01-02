@@ -247,3 +247,41 @@ class TestLocalRuntimeDisallowedCommands:
             assert passed_env["SUDO_ASKPASS"] == "/bin/false"
             assert passed_env["SSH_ASKPASS"] == "/bin/false"
             assert passed_env["SSH_ASKPASS_REQUIRE"] == "force"
+
+
+class TestPythonInlineScopePrecision:
+    def test_allows_python_attribute_s_info_when_target_in_scope(self):
+        from pentestagent.workspaces.validation import enforce_scope
+
+        decision = enforce_scope(
+            "terminal",
+            {
+                "command": (
+                    'python3 -c "import ldap3; '
+                    "s=ldap3.Server('192.168.128.134'); print(s.info)\""
+                )
+            },
+            explicit_scope=["192.168.128.134"],
+        )
+        assert decision.allowed is True
+        assert "192.168.128.134" in decision.candidates
+        assert "s.info" not in decision.candidates
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "python3 -c \"import urllib.request; urllib.request.urlopen('http://evil.info/a')\"",
+            "python3 -c \"import socket; socket.create_connection(('10.0.0.5', 80))\"",
+            'python3 -c "def ( evil.info"',
+            "python3 -c \"x=1; u=f'http://evil.com/{x}'\"",
+        ],
+    )
+    def test_blocks_out_of_scope_and_unparseable_python_inline(self, cmd: str):
+        from pentestagent.workspaces.validation import ScopeError, enforce_scope
+
+        with pytest.raises(ScopeError):
+            enforce_scope(
+                "terminal",
+                {"command": cmd},
+                explicit_scope=["192.168.128.134"],
+            )

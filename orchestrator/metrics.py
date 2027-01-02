@@ -38,8 +38,11 @@ _LEGACY_MAX_INLINE_CHARS = 3500
 _LEGACY_MAX_INLINE_LINES = 80
 _WORKER_ROLES: frozenset[str] = frozenset({"worker", "worker_closing"})
 _DEFAULT_HIGH_STUCK_RATE = 0.25
+_DEFAULT_HIGH_FAILED_RATE = 0.25
+_DEFAULT_HIGH_PENDING_RATIO = 0.30
 _DEFAULT_HIGH_WORKER_P95_TOKENS = 12000.0
 _DEFAULT_HIGH_STRATEGIST_P95_TOKENS = 3500.0
+_VOLATILE_VECTOR_KEYS: frozenset[str] = frozenset({"timeout", "working_dir"})
 
 
 def _redact_text(value: Any, *, max_len: int = 240) -> str:
@@ -100,7 +103,10 @@ def _normalize_vector_text(raw: Any) -> str:
                 norm_dict = {
                     str(k).strip().lower(): _WHITESPACE_RE.sub(" ", str(v)).strip().lower()
                     for k, v in sorted(parsed.items(), key=lambda kv: str(kv[0]).lower())
+                    if str(k).strip().lower() not in _VOLATILE_VECTOR_KEYS
                 }
+                if len(norm_dict) == 1 and "command" in norm_dict:
+                    return norm_dict["command"]
                 return json.dumps(norm_dict, sort_keys=True, ensure_ascii=False)
         except json.JSONDecodeError:
             logger.debug("Technique string is not JSON; normalizing as plain text")
@@ -157,6 +163,11 @@ class TaskOutcomeStats(OrchestratorModel):
     cancelled_rate: float = Field(ge=0.0, le=1.0)
     avg_attempts_per_task: float = Field(ge=0.0)
     avg_steps_per_task: float = Field(ge=0.0)
+    executed_tasks: int = Field(default=0, ge=0)
+    pending_tasks: int = Field(default=0, ge=0)
+    executed_completed_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    executed_stuck_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    executed_failed_rate: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
 class RepeatedVectorStats(OrchestratorModel):
@@ -295,6 +306,15 @@ def _compute_task_stats(tasks: Sequence[sqlite3.Row]) -> TaskOutcomeStats:
         steps_sum += _safe_int(row["steps_used"])
 
     denom = float(total) if total > 0 else 1.0
+    pending_cnt = counts.get("pending", 0)
+    executed_cnt = (
+        counts.get("completed", 0)
+        + counts.get("failed", 0)
+        + counts.get("stuck", 0)
+        + counts.get("exhausted", 0)
+        + counts.get("interrupted", 0)
+    )
+    exec_denom = float(executed_cnt) if executed_cnt > 0 else 1.0
     return TaskOutcomeStats(
         total_tasks=total,
         counts_by_status=counts,
@@ -306,6 +326,17 @@ def _compute_task_stats(tasks: Sequence[sqlite3.Row]) -> TaskOutcomeStats:
         cancelled_rate=counts.get("cancelled", 0) / denom if total > 0 else 0.0,
         avg_attempts_per_task=(attempts_sum / denom) if total > 0 else 0.0,
         avg_steps_per_task=(steps_sum / denom) if total > 0 else 0.0,
+        executed_tasks=executed_cnt,
+        pending_tasks=pending_cnt,
+        executed_completed_rate=(
+            counts.get("completed", 0) / exec_denom if executed_cnt > 0 else 0.0
+        ),
+        executed_stuck_rate=(
+            counts.get("stuck", 0) / exec_denom if executed_cnt > 0 else 0.0
+        ),
+        executed_failed_rate=(
+            counts.get("failed", 0) / exec_denom if executed_cnt > 0 else 0.0
+        ),
     )
 
 
@@ -633,10 +664,30 @@ def _build_health_warnings(
             f"Repeated vector rate is {negative_memory.repeated_vector_rate * 100:.1f}% "
             f"({negative_memory.repeated_vectors_count} repeat(s) after failed_attempts; target 0%)."
         )
-    if tasks.stuck_rate > _DEFAULT_HIGH_STUCK_RATE:
+    if tasks.stuck_rate > _DEFAULT_HIGH_STUCK_RATE or (
+        tasks.executed_tasks > 0 and tasks.executed_stuck_rate > _DEFAULT_HIGH_STUCK_RATE
+    ):
         warnings.append(
-            f"High stuck task rate ({tasks.stuck_rate * 100:.1f}%); "
+            f"High stuck task rate (total={tasks.stuck_rate * 100:.1f}%, "
+            f"executed={tasks.executed_stuck_rate * 100:.1f}%); "
             "review StuckBreakerConfig thresholds and task acceptance criteria."
+        )
+    if (
+        tasks.executed_tasks >= 4
+        and tasks.executed_failed_rate > _DEFAULT_HIGH_FAILED_RATE
+    ):
+        warnings.append(
+            f"High failed task rate ({tasks.executed_failed_rate * 100:.1f}% of "
+            f"{tasks.executed_tasks} executed); review local_max_steps and tool errors."
+        )
+    if (
+        tasks.total_tasks >= 10
+        and (tasks.pending_tasks / tasks.total_tasks) > _DEFAULT_HIGH_PENDING_RATIO
+    ):
+        warnings.append(
+            f"Pending queue bloat: {tasks.pending_tasks}/{tasks.total_tasks} tasks "
+            f"({(tasks.pending_tasks / tasks.total_tasks) * 100:.1f}%) left pending; "
+            "tighten max_pending_tasks and task deduplication."
         )
     if worker_tokens.p95_total_tokens > _DEFAULT_HIGH_WORKER_P95_TOKENS:
         warnings.append(
@@ -881,8 +932,10 @@ class CampaignMetricsAnalyzer:
                 f"| exhausted | {tk.counts_by_status.get('exhausted', 0)} | {tk.exhausted_rate * 100:.1f}% |",
                 f"| interrupted | {tk.counts_by_status.get('interrupted', 0)} | {tk.interrupted_rate * 100:.1f}% |",
                 f"| cancelled | {tk.counts_by_status.get('cancelled', 0)} | {tk.cancelled_rate * 100:.1f}% |",
+                f"| pending | {tk.pending_tasks} | {(tk.pending_tasks / tk.total_tasks * 100.0) if tk.total_tasks > 0 else 0.0:.1f}% |",
                 "",
                 f"- Total tasks: **{tk.total_tasks}** | Avg attempts/task: **{tk.avg_attempts_per_task:.2f}** | Avg steps/task: **{tk.avg_steps_per_task:.2f}**",
+                f"- Executed tasks: **{tk.executed_tasks}** | Executed completed: **{tk.executed_completed_rate * 100:.1f}%** | stuck: **{tk.executed_stuck_rate * 100:.1f}%** | failed: **{tk.executed_failed_rate * 100:.1f}%**",
                 "",
                 "## Negative Memory (`failed_attempts`)",
                 "",

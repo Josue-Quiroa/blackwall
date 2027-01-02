@@ -73,17 +73,22 @@ _WORKER_SYSTEM_PROMPT = (
     "package installers (`pip`, `apt`, `dpkg`, `npm`), `bash -c`, `setsid`, `nohup`, background daemons, "
     "or literal newlines in `python3 -c` (use single-line `;`).\n"
     "- For `nmap`, use `--host-timeout 60s` and avoid `--version-all`.\n"
-    "- Do NOT run multi-binary `which a b c` checks (exits 1 if any binary is missing) or tool-hunting (`ls /usr/bin`, `find /`); "
-    "invoke the tool directly (prefer `netexec smb` over `smbclient -L`).\n"
+    "- Do NOT run multi-binary `which a b c` checks (exits 1 if any binary is missing) or tool-hunting (`ls /usr/bin`, `find /`). "
+    "Obey `Tools:` / `Missing:` in `Runtime:` (NEVER call binaries in `Missing:`); "
+    "if `smbclient(impacket)` is listed, do NOT pass Samba `-L //host -N` flags — prefer `netexec smb` over `smbclient -L` "
+    "(`netexec` has NO `rpc` protocol; `netexec ldap --query FILTER ATTRS` uses positional args).\n"
     "- If output is offloaded (`[artifact_offloaded] artifact_id=...`), inspect it with "
     "`grep_artifact` or `read_artifact_lines` instead of re-running the command.\n"
     "- Batch confirmed hosts/services/credentials/findings in `record_fact` (`entity=\"host\"` with `services=[...]` or batch `records`). "
     "Record ONLY confirmed `open` ports in `entity=\"service\"` (NEVER `filtered` or `closed`). "
+    "Record `entity=\"credential\"` ONLY for actual discovered/validated secrets (password/hash/token/key) — NEVER save public contact emails without a secret as `secret_type=\"password\"` (put emails in a `finding`). "
+    "Use `severity=\"info\"` for denied/hardened checks (`STATUS_ACCESS_DENIED`, `Login failed`, `anonymous bind rejected`, `hardened`); reserve `low`/`medium`/`high`/`critical` for real exposures (e.g., IDOR, SMB `signing:False`, weak auth). "
+    "Normalize `nmap` LDAP banner domain suffixes (e.g., `ninja.hack0.` -> `ninja.hack`). "
     "Consolidate repetitive findings on the same vector/endpoint (e.g., IDs `1..12`) into 1 consolidated finding. "
     "Return final JSON immediately once acceptance criteria are met, "
     "and NEVER repeat vectors listed under `Negative Memory (failed_attempts)`.\n"
-    "- AD anti-lockout: when domain lockout threshold is unknown, NEVER test more than 1-2 passwords "
-    "per user (avoid account lockouts such as KDC_ERR_CLIENT_REVOKED).\n"
+    "- Anti-lockout: when lockout threshold is unknown, NEVER test more than 1-2 passwords "
+    "per user on ANY authenticated service (AD/SMB/WinRM/MSSQL; avoid KDC_ERR_CLIENT_REVOKED).\n"
     "When done, respond with NO tool calls and a JSON object matching: "
     '{"status": "completed|failed|stuck|interrupted", "summary": "...", '
     '"new_facts_count": 0, "failed_attempts": [], "suggested_next_vectors": [], '
@@ -95,7 +100,8 @@ _CLOSING_SYSTEM_PROMPT = (
     "Do NOT request tools. Return ONLY a strict JSON object with keys: "
     "status, summary, new_facts_count, failed_attempts, suggested_next_vectors, "
     "steps_used, cost_used_usd. Each failed_attempts item must have: "
-    "host, service, technique, reason, and optional evidence_artifact_id."
+    "host, service, technique, reason, and optional evidence_artifact_id. "
+    "Keep failed_attempts concise and deduplicated (at most 5 entries) so the JSON fits cleanly."
 )
 
 
@@ -128,7 +134,7 @@ class WorkerConfig:
 
     max_initial_context_tokens: int = 1500
     tool_timeout_sec: int = 120
-    closing_max_tokens: int = 600
+    closing_max_tokens: int = 1200
     include_artifact_tools: bool = True
     enforce_tool_profile: bool = False
     stuck_config: Optional[StuckBreakerConfig] = None
@@ -268,7 +274,7 @@ def _extract_usage_tokens(usage: Any) -> tuple[int, int]:
     return max(0, p), max(0, c)
 
 
-_MAX_WORKER_PROMPT_TOKENS = 6500
+_MAX_WORKER_PROMPT_TOKENS = 5800
 _KEEP_RECENT_TOOL_MSGS = 3
 _MAX_OLDER_TOOL_CHARS = 500
 _COMPACTED_TOOL_SUFFIX = (
@@ -657,15 +663,30 @@ class EphemeralWorker:
         step_trace: Sequence[_StepTraceEntry],
     ) -> list[FailedAttemptRecord]:
         attempts: list[FailedAttemptRecord] = []
+        seen: set[tuple[str, str, str]] = set()
         for entry in step_trace:
             if entry.exit_code == 0 and not entry.tool_exception:
                 continue
+            raw_tech = entry.technique
+            if entry.tool_name == "terminal" and raw_tech.lstrip().startswith("{"):
+                try:
+                    parsed = json.loads(raw_tech)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict) and parsed.get("command"):
+                    raw_tech = str(parsed["command"])
+            service = _redact_clip(entry.tool_name, 128) or "tool"
+            technique = _redact_clip(raw_tech, 200) or "unknown"
+            dedup_key = (task.host.lower(), service.lower(), technique.lower())
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
             err_detail = entry.error_text or f"exit_code={entry.exit_code}"
             attempts.append(
                 FailedAttemptRecord(
                     host=task.host,
-                    service=_redact_clip(entry.tool_name, 128) or "tool",
-                    technique=_redact_clip(entry.technique, 200) or "unknown",
+                    service=service,
+                    technique=technique,
                     reason=_redact_clip(err_detail, 1000) or "tool error",
                     evidence_artifact_id=self._validate_artifact_id(
                         task.campaign_id, entry.artifact_id
@@ -1071,6 +1092,7 @@ class EphemeralWorker:
         forced_status: Optional[WorkerStatus] = None
         stop_reason = ""
         allow_closing_llm = False
+        budget_warned = False
 
         while True:
             total_new_facts = max(0, _count_facts(self.fact_store) - initial_facts)
@@ -1479,6 +1501,35 @@ class EphemeralWorker:
                 stop_reason = abort_reason
                 allow_closing_llm = True
                 break
+
+            if (
+                not budget_warned
+                and running_task.max_steps >= 5
+                and (running_task.max_steps - run_steps) == 2
+            ):
+                budget_warned = True
+                warn_msg = (
+                    f"[BUDGET_WARNING] Only 2 steps remain "
+                    f"({run_steps}/{running_task.max_steps}). Stop exploratory commands "
+                    "now: call record_fact for any confirmed findings/services on your "
+                    "next turn, then return your final JSON summary."
+                )
+                messages.append({"role": "system", "content": warn_msg})
+                self.db.append_task_event(
+                    running_task.campaign_id,
+                    running_task.id,
+                    "worker_budget_warning",
+                    from_status=TaskStatus.RUNNING,
+                    to_status=TaskStatus.RUNNING,
+                    reason=_redact_clip(warn_msg, 400),
+                    payload=_redact_payload(
+                        {
+                            "step_number": run_steps,
+                            "max_steps": running_task.max_steps,
+                            "steps_remaining": running_task.max_steps - run_steps,
+                        }
+                    ),
+                )
 
         effective_status = forced_status or WorkerStatus.FAILED
         total_new_facts = max(0, _count_facts(self.fact_store) - initial_facts)

@@ -1021,6 +1021,8 @@ def handle_campaign_run(
                 config=StrategistConfig(
                     repair_state_errors=True,
                     validate_tool_profiles=True,
+                    max_pending_tasks=8,
+                    deduplicate_pending_tasks=True,
                 ),
             )
             worker_factory = build_profiled_worker_factory(
@@ -1134,6 +1136,8 @@ def handle_campaign_resume(
                 config=StrategistConfig(
                     repair_state_errors=True,
                     validate_tool_profiles=True,
+                    max_pending_tasks=8,
+                    deduplicate_pending_tasks=True,
                 ),
             )
             worker_factory = build_profiled_worker_factory(

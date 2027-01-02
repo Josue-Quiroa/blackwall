@@ -68,16 +68,16 @@ class SnapshotQuotas:
 
 STRATEGIST_QUOTAS = SnapshotQuotas(
     max_total_tokens=2100,
-    objective_budget_tokens=180,
-    facts_tokens=950,
+    objective_budget_tokens=220,
+    facts_tokens=910,
     tasks_tokens=470,
     failed_attempts_tokens=500,
 )
 
 WORKER_QUOTAS = SnapshotQuotas(
     max_total_tokens=1500,
-    objective_budget_tokens=150,
-    facts_tokens=700,
+    objective_budget_tokens=200,
+    facts_tokens=650,
     tasks_tokens=300,
     failed_attempts_tokens=350,
 )
@@ -376,7 +376,7 @@ class SnapshotBuilder:
         scope_line = f"Scope: {sorted_scope}"
         base_lines = [header, meta_line, budget_line, scope_line]
         if runtime_capabilities:
-            cleaned_rt = _clean_line(runtime_capabilities, max_chars=140)
+            cleaned_rt = _clean_line(runtime_capabilities, max_chars=300)
             if cleaned_rt:
                 base_lines.append(f"Runtime: {cleaned_rt}")
         base = "\n".join(base_lines)
@@ -492,7 +492,7 @@ class SnapshotBuilder:
         campaign_id: str,
         *,
         worker_task: Optional[TaskRecord] = None,
-    ) -> tuple[list[tuple[str, int]], int]:
+    ) -> tuple[list[tuple[str, int]], int, str]:
         tasks = self.db.list_tasks(campaign_id, limit=_TASK_QUERY_CAP)
         if worker_task is not None:
             dep_set = set(worker_task.depends_on)
@@ -518,7 +518,7 @@ class SnapshotBuilder:
                 reverse=True,
             )
             ordered = [*dep_tasks, *same_host, *other_tasks]
-            return [(_format_task_worker(t), 1) for t in ordered], len(ordered)
+            return [(_format_task_worker(t), 1) for t in ordered], len(ordered), "## Tasks"
 
         active = sorted(
             (t for t in tasks if t.status in _ACTIVE_TASK_STATUSES),
@@ -537,8 +537,20 @@ class SnapshotBuilder:
             key=lambda t: (t.updated_at, t.id),
             reverse=True,
         )
-        ordered = [*active, *pending, *recent]
-        return [(_format_task_strategist(t), 1) for t in ordered], len(ordered)
+        ordered = [*active, *pending[:5], *recent[:5], *pending[5:], *recent[5:]]
+        status_counts: dict[str, int] = {}
+        for t in tasks:
+            status_counts[t.status.value] = status_counts.get(t.status.value, 0) + 1
+        tasks_header = (
+            "## Tasks\n"
+            f"Queue: active={len(active)} "
+            f"pending={status_counts.get('pending', 0)} "
+            f"completed={status_counts.get('completed', 0)} "
+            f"failed={status_counts.get('failed', 0)} "
+            f"stuck={status_counts.get('stuck', 0)} "
+            f"cancelled={status_counts.get('cancelled', 0)}"
+        )
+        return [(_format_task_strategist(t), 1) for t in ordered], len(ordered), tasks_header
 
     def _collect_negative_memory_entries(
         self,
@@ -656,11 +668,11 @@ class SnapshotBuilder:
             max_tokens=facts_b,
         )
 
-        task_entries, total_tasks = self._collect_task_entries(
+        task_entries, total_tasks, tasks_header = self._collect_task_entries(
             campaign_id, worker_task=worker_task
         )
         tasks_text, tasks_inc, tasks_omit = _pack_lines_with_omission(
-            header="## Tasks",
+            header=tasks_header,
             entries=task_entries,
             total_records=total_tasks,
             kind="tasks",

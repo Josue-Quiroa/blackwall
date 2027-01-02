@@ -732,6 +732,179 @@ def test_strategist_system_prompt_documents_operational_and_safety_rules() -> No
     assert "verify" in _STRATEGIST_SYSTEM_PROMPT.lower()
     assert "Budget:" in _STRATEGIST_SYSTEM_PROMPT
     assert "20%" in _STRATEGIST_SYSTEM_PROMPT
+    assert "Missing:" in _STRATEGIST_SYSTEM_PROMPT
+    assert "reprioritize" in _STRATEGIST_SYSTEM_PROMPT
     assert estimate_tokens(_STRATEGIST_SYSTEM_PROMPT) <= 850
+
+
+@pytest.mark.asyncio
+async def test_strategist_deduplicates_pending_tasks_and_enforces_queue_cap(
+    orch_db: OrchestratorDB,
+    state_machine: TaskStateMachine,
+    created_campaign: CampaignRecord,
+) -> None:
+    from orchestrator.contracts import StrategistDecision, TaskPhase
+    from orchestrator.strategist import (
+        DuplicateTaskError,
+        PendingQueueLimitError,
+    )
+
+    existing = state_machine.create_task(
+        created_campaign.id,
+        make_task_spec(
+            host="192.168.128.137",
+            phase=TaskPhase.ENUM,
+            tool_profile="enum",
+            objective="Enumerate MSSQL instance version and authentication mode on SQL host",
+        ),
+        task_id="task-existing-mssql",
+    )
+
+    near_dup_task = {
+        "host": "192.168.128.137",
+        "phase": "enum",
+        "tool_profile": "enum",
+        "objective": "Enumerate MSSQL instance version and authentication mode for SQL",
+        "acceptance_criteria": ["Confirm MSSQL version and auth mode"],
+        "depends_on": [],
+        "priority": 85,
+        "max_steps": 10,
+        "max_cost_usd": 0.15,
+        "max_attempts": 2,
+    }
+    distinct_task = {
+        "host": "192.168.128.133",
+        "phase": "web",
+        "tool_profile": "web",
+        "objective": "Audit IIS HTTP service on port 80 for exposed routes and headers",
+        "acceptance_criteria": ["Capture root HTTP headers and links"],
+        "depends_on": [],
+        "priority": 80,
+        "max_steps": 10,
+        "max_cost_usd": 0.15,
+        "max_attempts": 2,
+    }
+
+    # 1. Near-duplicate against existing PENDING task raises DuplicateTaskError.
+    strat_strict = Strategist(
+        db=orch_db,
+        llm=_FakePlannerLLM([]),
+        config=StrategistConfig(max_pending_tasks=3, deduplicate_pending_tasks=True),
+    )
+    with pytest.raises(DuplicateTaskError):
+        strat_strict.apply_decision(
+            created_campaign.id,
+            StrategistDecision.model_validate(
+                {
+                    "action": "dispatch",
+                    "rationale": "Duplicate check",
+                    "new_tasks": [near_dup_task],
+                }
+            ),
+        )
+
+    # 2. Same-batch duplicate raises DuplicateTaskError.
+    with pytest.raises(DuplicateTaskError):
+        strat_strict.apply_decision(
+            created_campaign.id,
+            StrategistDecision.model_validate(
+                {
+                    "action": "dispatch",
+                    "rationale": "Batch dup",
+                    "new_tasks": [distinct_task, {**distinct_task, "priority": 70}],
+                }
+            ),
+        )
+
+    # 3. Replacing existing pending task via cancel_task_ids is allowed.
+    created, cancelled, _ = strat_strict.apply_decision(
+        created_campaign.id,
+        StrategistDecision.model_validate(
+            {
+                "action": "dispatch",
+                "rationale": "Replace stale task",
+                "new_tasks": [near_dup_task],
+                "cancel_task_ids": [existing.id],
+            }
+        ),
+    )
+    assert cancelled == [existing.id]
+    assert len(created) == 1
+
+    # 4. PendingQueueLimitError enforced when cap exceeded and repaired via cancel_task_ids.
+    llm_repair = _FakePlannerLLM(
+        [
+            _resp(
+                json.dumps(
+                    {
+                        "action": "dispatch",
+                        "rationale": "Overflow queue",
+                        "new_tasks": [
+                            distinct_task,
+                            {
+                                **distinct_task,
+                                "host": "192.168.128.136",
+                                "phase": "enum",
+                                "tool_profile": "enum",
+                                "objective": "Audit WinRM HTTP and HTTPS endpoints on SHARE",
+                            },
+                        ],
+                    }
+                )
+            ),
+            _resp(
+                json.dumps(
+                    {
+                        "action": "dispatch",
+                        "rationale": "Cancel old and dispatch one",
+                        "new_tasks": [distinct_task],
+                        "cancel_task_ids": [created[0].id],
+                    }
+                )
+            ),
+        ]
+    )
+    strat_repair = Strategist(
+        db=orch_db,
+        llm=llm_repair,
+        config=StrategistConfig(
+            max_repair_retries=1,
+            repair_state_errors=True,
+            max_pending_tasks=2,
+            deduplicate_pending_tasks=True,
+        ),
+    )
+    with pytest.raises(PendingQueueLimitError):
+        strat_repair.apply_decision(
+            created_campaign.id,
+            StrategistDecision.model_validate(
+                {
+                    "action": "dispatch",
+                    "rationale": "Too many pending",
+                    "new_tasks": [
+                        distinct_task,
+                        {
+                            **distinct_task,
+                            "host": "192.168.128.136",
+                            "phase": "enum",
+                            "tool_profile": "enum",
+                            "objective": "Audit WinRM HTTP and HTTPS endpoints on SHARE",
+                        },
+                    ],
+                }
+            ),
+        )
+    outcome = await strat_repair.plan_and_apply(created_campaign.id, "SNAP")
+    assert outcome.attempts_used == 2
+    assert outcome.cancelled_task_ids == [created[0].id]
+    assert len(outcome.created_tasks) == 1
+
+    # 5. Config validation rejects bad values.
+    with pytest.raises(ValueError):
+        StrategistConfig(max_pending_tasks=0)
+    with pytest.raises(ValueError):
+        StrategistConfig(max_pending_tasks=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        StrategistConfig(deduplicate_pending_tasks="yes")  # type: ignore[arg-type]
 
 

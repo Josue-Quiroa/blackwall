@@ -431,6 +431,27 @@ def test_nudge_pivot_at_70_percent_once_only() -> None:
     assert breaker_prog.pivots_issued == 0
 
 
+def test_nudge_pivot_fires_with_dynamic_artifacts_when_zero_facts_recorded() -> None:
+    breaker = StuckBreaker(StuckBreakerConfig(max_steps=10))
+    actions: list[StuckAction] = []
+    for step in range(1, 11):
+        dec = breaker.record_step(
+            tool_name="terminal",
+            arguments={"command": f"curl http://10.10.10.10/page/{step}"},
+            exit_code=0,
+            new_facts_count=0,
+            new_artifact_id=f"art-{step}",
+            artifact_sha256=f"{step:064x}",
+            artifact_byte_size=2048,
+        )
+        actions.append(dec.action)
+    assert breaker.has_evidence_progress is True
+    assert actions[:6] == [StuckAction.CONTINUE] * 6
+    assert actions[6] is StuckAction.NUDGE_PIVOT
+    assert actions[7:] == [StuckAction.CONTINUE] * 3
+    assert breaker.pivots_issued == 1
+
+
 def test_reset_and_snapshot() -> None:
     breaker = StuckBreaker(StuckBreakerConfig(max_steps=10))
     breaker.record_step(

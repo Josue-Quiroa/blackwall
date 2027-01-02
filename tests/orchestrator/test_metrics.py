@@ -1342,3 +1342,106 @@ def test_cli_campaign_report_include_facts_readonly(
     assert orch_only_db.stat().st_mtime_ns == only_mtime
 
 
+def test_metrics_executed_rates_pending_bloat_and_timeout_insensitive_vectors(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "metrics_v3_pattern.db"
+    db = OrchestratorDB(db_path)
+    try:
+        sm = TaskStateMachine(db)
+        camp = db.create_campaign(
+            CampaignSpec(
+                name="V3 Pattern Lab",
+                objective="Verify executed-task rates, pending bloat warning, and repeat normalization.",
+                target_scope=["10.99.0.90"],
+                max_cost_usd=10.0,
+                max_steps=400,
+            ),
+            campaign_id="camp-v3-pat",
+        )
+        # 38 pending, 9 completed, 13 failed, 13 stuck, 7 cancelled = 80 total (35 executed)
+        for i in range(38):
+            sm.create_task(
+                camp.id,
+                make_task_spec(host="10.99.0.90", tool_profile="enum"),
+                task_id=f"p-{i}",
+            )
+        for i in range(9):
+            t = sm.create_task(
+                camp.id,
+                make_task_spec(host="10.99.0.90", tool_profile="recon"),
+                task_id=f"c-{i}",
+            )
+            sm.transition_task(t.id, TaskStatus.RUNNING, reason="run")
+            sm.transition_task(t.id, TaskStatus.COMPLETED, reason="ok", delta_steps=1)
+        for i in range(13):
+            t = sm.create_task(
+                camp.id,
+                make_task_spec(host="10.99.0.90", tool_profile="enum"),
+                task_id=f"f-{i}",
+            )
+            sm.transition_task(t.id, TaskStatus.RUNNING, reason="run")
+            sm.transition_task(t.id, TaskStatus.FAILED, reason="fail", delta_steps=1)
+        for i in range(13):
+            t = sm.create_task(
+                camp.id,
+                make_task_spec(host="10.99.0.90", tool_profile="enum"),
+                task_id=f"s-{i}",
+            )
+            sm.transition_task(t.id, TaskStatus.RUNNING, reason="run")
+            sm.transition_task(t.id, TaskStatus.STUCK, reason="stuck", delta_steps=1)
+        for i in range(7):
+            t = sm.create_task(
+                camp.id,
+                make_task_spec(host="10.99.0.90", tool_profile="enum"),
+                task_id=f"x-{i}",
+            )
+            sm.transition_task(t.id, TaskStatus.CANCELLED, reason="cancel")
+
+        # Repeated vector ignoring volatile timeout and matching plain command vs JSON
+        db.record_failed_attempt(
+            camp.id,
+            "f-0",
+            FailedAttemptRecord(
+                host="10.99.0.90",
+                service="terminal",
+                technique='{"command": "smbclient -L //10.99.0.90 -N", "timeout": 30}',
+                reason="exit 2",
+            ),
+        )
+        db.append_task_event(
+            camp.id,
+            "f-1",
+            "tool_executed",
+            from_status=TaskStatus.RUNNING,
+            to_status=TaskStatus.RUNNING,
+            payload={
+                "tool_name": "terminal",
+                "host": "10.99.0.90",
+                "technique": '{"command": "smbclient -L //10.99.0.90 -N", "timeout": 60}',
+                "exit_code": 2,
+                "step_number": 1,
+                "attempt": 1,
+            },
+        )
+    finally:
+        db.close()
+
+    analyzer = CampaignMetricsAnalyzer(db_path)
+    rep = analyzer.analyze("camp-v3-pat")
+    assert rep.tasks.total_tasks == 80
+    assert rep.tasks.pending_tasks == 38
+    assert rep.tasks.executed_tasks == 35
+    assert rep.tasks.executed_completed_rate == pytest.approx(9 / 35)
+    assert rep.tasks.executed_stuck_rate == pytest.approx(13 / 35)
+    assert rep.tasks.executed_failed_rate == pytest.approx(13 / 35)
+    assert rep.negative_memory.repeated_vectors_count == 1
+    assert any("stuck task rate" in w.lower() for w in rep.health_warnings)
+    assert any("failed task rate" in w.lower() for w in rep.health_warnings)
+    assert any("pending" in w.lower() for w in rep.health_warnings)
+
+    md = analyzer.to_markdown(rep)
+    assert "| pending | 38 |" in md
+    assert "Executed tasks: **35**" in md
+
+

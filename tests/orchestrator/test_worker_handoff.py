@@ -1105,7 +1105,8 @@ async def test_closing_call_skipped_when_global_budget_exhausted_at_close(
     res = await worker.run(task)
     assert res.status is WorkerStatus.STUCK
     assert llm.call_count == 3  # NO 4th closing call!
-    assert len(res.failed_attempts) == 3
+    assert len(res.failed_attempts) == 1
+    assert res.failed_attempts[0].technique == "same cmd"
     t_after = orch_db.get_task(task.id)
     assert t_after is not None
     assert t_after.status is TaskStatus.STUCK
@@ -1433,6 +1434,112 @@ def test_worker_system_prompt_documents_calibration_rules() -> None:
     assert "consolidat" in _WORKER_SYSTEM_PROMPT.lower()
     assert "--host-timeout 60s" in _WORKER_SYSTEM_PROMPT
     assert "--version-all" in _WORKER_SYSTEM_PROMPT
+    assert "Missing:" in _WORKER_SYSTEM_PROMPT
+    assert "smbclient(impacket)" in _WORKER_SYSTEM_PROMPT
+    assert 'entity="credential"' in _WORKER_SYSTEM_PROMPT
+    assert 'severity="info"' in _WORKER_SYSTEM_PROMPT
+    assert "ninja.hack0" in _WORKER_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_worker_budget_warning_and_closing_defaults_and_clean_fallback(
+    orch_db: OrchestratorDB,
+    state_machine: TaskStateMachine,
+    created_campaign: CampaignRecord,
+    tmp_path: Path,
+) -> None:
+    from orchestrator.worker import _StepTraceEntry
+
+    assert WorkerConfig().closing_max_tokens == 1200
+
+    store = _make_artifact_store(orch_db, tmp_path)
+    task = state_machine.create_task(
+        created_campaign.id, make_task_spec(max_steps=5, max_cost_usd=5.0)
+    )
+
+    async def _ok(args: dict[str, Any], runtime: Any) -> str:
+        del args, runtime
+        return "Exit Code: 0\nok"
+
+    llm = _ScriptedLLM(
+        [
+            *[
+                LLMResponse(
+                    content="",
+                    tool_calls=[_tc(f"w{i}", "terminal", {"command": f"echo step{i}"})],
+                    usage=_usage(10, 0),
+                    model="test-model",
+                )
+                for i in range(4)
+            ],
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "status": "completed",
+                        "summary": "Wrapped up cleanly after warning.",
+                        "new_facts_count": 0,
+                        "failed_attempts": [],
+                        "suggested_next_vectors": [],
+                        "steps_used": 5,
+                        "cost_used_usd": 0.0,
+                    }
+                ),
+                tool_calls=None,
+                usage=_usage(10, 0),
+                model="test-model",
+            ),
+        ]
+    )
+    worker = EphemeralWorker(
+        db=orch_db,
+        state_machine=state_machine,
+        llm=llm,
+        runtime=_FakeRuntime(),
+        tools=[_make_tool("terminal", _ok)],
+        artifact_store=store,
+        scope=["10.10.10.10"],
+    )
+    res = await worker.run(task)
+    assert res.status is WorkerStatus.COMPLETED
+
+    # Warning injected after step 3 (5 - 3 == 2), visible on call index 3 (step 4).
+    assert any(
+        m.get("role") == "system" and "[BUDGET_WARNING]" in str(m.get("content", ""))
+        for m in llm.calls[3]["messages"]
+    )
+    warn_events = [
+        e
+        for e in orch_db.list_task_events(created_campaign.id, task_id=task.id)
+        if e.event_type == "worker_budget_warning"
+    ]
+    assert len(warn_events) == 1
+
+    # Deterministic fallback extracts clean command from terminal JSON and deduplicates.
+    trace = [
+        _StepTraceEntry(
+            step_number=1,
+            tool_name="terminal",
+            technique='{"command": "rpcclient -N 10.10.10.10", "timeout": 30}',
+            exit_code=-1,
+            tool_exception=True,
+            error_text="[Errno 2] No such file or directory",
+            artifact_id=None,
+            new_facts_count=0,
+        ),
+        _StepTraceEntry(
+            step_number=2,
+            tool_name="terminal",
+            technique='{"command": "rpcclient -N 10.10.10.10", "timeout": 60}',
+            exit_code=-1,
+            tool_exception=True,
+            error_text="[Errno 2] No such file or directory",
+            artifact_id=None,
+            new_facts_count=0,
+        ),
+    ]
+    deduped = worker._build_deterministic_failed_attempts(task, trace)
+    assert len(deduped) == 1
+    assert deduped[0].technique == "rpcclient -N 10.10.10.10"
 
 
 @pytest.mark.asyncio

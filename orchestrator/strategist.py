@@ -72,10 +72,10 @@ _STRATEGIST_SYSTEM_PROMPT = (
     "- AD anti-lockout: if lockout threshold is unknown, NEVER test >1-2 passwords/user (avoid KDC_ERR_CLIENT_REVOKED).\n"
     "- Skip closed/unconfirmed ports absent from `## Confirmed Facts` (no dig/nslookup w/o 53; no web w/o 80/443).\n"
     '- Early finish: emit `"action": "finish"` once viable scope vectors are exhausted and findings consolidated.\n'
-    "- Respect Runtime: no sudo, UDP/raw-socket, or listeners/daemons on <1024 if non-root or no background daemons.\n"
-    "- No redundant verify: skip verify on [VERIFIED] findings or completed verify vectors; pivot or finish.\n"
+    "- Respect Runtime: no sudo, UDP/raw-socket, or listeners/daemons on <1024 if non-root; skip tools listed in Missing:.\n"
+    "- No redundant verify: skip verify on [VERIFIED] findings or completed verify vectors; cover open HTTP/80 before finish.\n"
     "- Read Budget: literally; never call budget exhausted with >20% left.\n"
-    "- Never duplicate pending/completed/stuck/failed tasks in `## Tasks`; cap follow-ups per exhausted/read-only endpoint at <=2.\n"
+    "- Keep pending<=8: when pending>0 prefer reprioritize/cancel_task_ids over duplicates; cap follow-ups per endpoint at <=2.\n"
     "- Keep per-task `max_steps` tight: 8..12 for recon/enum/verify, 10..15 for web/ad/exploit."
 )
 
@@ -144,6 +144,48 @@ class StrategistOwnershipError(StrategistError):
     """Raised when cancel_task_ids or reprioritize references a missing or foreign task."""
 
 
+class DuplicateTaskError(StrategistError):
+    """Raised when a dispatched task duplicates an existing or same-batch pending task."""
+
+
+class PendingQueueLimitError(StrategistError):
+    """Raised when dispatching new tasks would exceed ``StrategistConfig.max_pending_tasks``."""
+
+
+_OBJECTIVE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "with", "from", "that", "this", "into", "onto",
+        "host", "task", "check", "probe", "enumerate", "enum", "via", "all",
+    }
+)
+_OBJ_TOKEN_RE = re.compile(r"[a-z0-9]{3,}")
+
+
+def _objective_token_set(text: str) -> frozenset[str]:
+    tokens = {
+        tok
+        for tok in _OBJ_TOKEN_RE.findall(text.lower())
+        if tok not in _OBJECTIVE_STOPWORDS
+    }
+    return frozenset(tokens)
+
+
+def _objectives_are_near_duplicate(
+    a: str, b: str, *, threshold: float = 0.65
+) -> bool:
+    norm_a = " ".join(a.lower().split())
+    norm_b = " ".join(b.lower().split())
+    if norm_a == norm_b:
+        return True
+    toks_a = _objective_token_set(norm_a)
+    toks_b = _objective_token_set(norm_b)
+    if len(toks_a) < 3 or len(toks_b) < 3:
+        return False
+    inter = len(toks_a & toks_b)
+    union = len(toks_a | toks_b)
+    return union > 0 and (inter / union) >= threshold
+
+
 class StrategistBudgetExceededError(BudgetExceededError):
     """BudgetExceededError carrying partial Strategist usage incurred before the trip."""
 
@@ -173,6 +215,8 @@ class StrategistConfig:
     max_tokens: int = 1200
     repair_state_errors: bool = False
     validate_tool_profiles: bool = False
+    max_pending_tasks: Optional[int] = None
+    deduplicate_pending_tasks: bool = True
 
     def __post_init__(self) -> None:
         if (
@@ -191,6 +235,14 @@ class StrategistConfig:
             raise ValueError("repair_state_errors must be a boolean")
         if not isinstance(self.validate_tool_profiles, bool):
             raise ValueError("validate_tool_profiles must be a boolean")
+        if self.max_pending_tasks is not None and (
+            isinstance(self.max_pending_tasks, bool)
+            or not isinstance(self.max_pending_tasks, int)
+            or self.max_pending_tasks < 1
+        ):
+            raise ValueError("max_pending_tasks must be a positive integer or None")
+        if not isinstance(self.deduplicate_pending_tasks, bool):
+            raise ValueError("deduplicate_pending_tasks must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -522,7 +574,7 @@ class Strategist:
                         reason="cannot reprioritize task in terminal status",
                     )
 
-            # 3. Validate new_tasks tool profiles, dependencies, and full DAG acyclicity.
+            # 3. Validate new_tasks tool profiles, deps, DAG, then queue cap & deduplication.
             if specs:
                 if self.config.validate_tool_profiles:
                     for spec in specs:
@@ -567,6 +619,49 @@ class Strategist:
                 for tid, spec in zip(resolved_ids, specs, strict=True):
                     full_graph[tid] = list(spec.depends_on)
                 validate_dag(full_graph)
+
+                surviving_pending = [
+                    t
+                    for t in existing_tasks
+                    if t.status is TaskStatus.PENDING and t.id not in cancel_set
+                ]
+                if (
+                    self.config.max_pending_tasks is not None
+                    and len(surviving_pending) + len(specs)
+                    > self.config.max_pending_tasks
+                ):
+                    raise PendingQueueLimitError(
+                        f"Pending queue limit exceeded: {len(surviving_pending)} surviving + "
+                        f"{len(specs)} new > max_pending_tasks={self.config.max_pending_tasks}. "
+                        "Cancel or reprioritize existing pending tasks instead of adding more."
+                    )
+                if self.config.deduplicate_pending_tasks:
+                    seen_pending: list[tuple[str, str, str, str]] = [
+                        (
+                            t.id,
+                            t.host.strip().lower(),
+                            t.phase.value,
+                            t.objective,
+                        )
+                        for t in surviving_pending
+                    ]
+                    for tid, spec in zip(resolved_ids, specs, strict=True):
+                        norm_host = spec.host.strip().lower()
+                        norm_phase = spec.phase.value
+                        for other_id, other_host, other_phase, other_obj in seen_pending:
+                            if (
+                                other_host == norm_host
+                                and other_phase == norm_phase
+                                and _objectives_are_near_duplicate(
+                                    spec.objective, other_obj
+                                )
+                            ):
+                                raise DuplicateTaskError(
+                                    f"Duplicate pending task on {spec.host} ({norm_phase}) "
+                                    f"already queued as {other_id!r}; reprioritize or cancel "
+                                    "it instead of dispatching a duplicate."
+                                )
+                        seen_pending.append((tid, norm_host, norm_phase, spec.objective))
 
             # 4. All validations passed — apply writes atomically on the same connection.
             now = _utc_now_iso()
@@ -793,6 +888,8 @@ class Strategist:
                             StrategistOwnershipError,
                             InvalidTransitionError,
                             UnknownToolProfileError,
+                            DuplicateTaskError,
+                            PendingQueueLimitError,
                         ) as exc:
                             last_state_exc = exc
                             error_msg = (
@@ -830,7 +927,9 @@ class Strategist:
 
 
 __all__ = [
+    "DuplicateTaskError",
     "LLMCallTelemetry",
+    "PendingQueueLimitError",
     "Strategist",
     "StrategistBudgetExceededError",
     "StrategistConfig",

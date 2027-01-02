@@ -189,6 +189,7 @@ class StuckBreaker:
         self._steps_recorded = 0
         self._pivots_issued = 0
         self._has_evidence_progress = False
+        self._has_fact_progress = False
 
     @property
     def consecutive_errors(self) -> int:
@@ -219,6 +220,7 @@ class StuckBreaker:
         self._steps_recorded = 0
         self._pivots_issued = 0
         self._has_evidence_progress = False
+        self._has_fact_progress = False
 
     def snapshot(self) -> dict[str, Any]:
         """Return a JSON-serializable summary of current detector counters."""
@@ -311,6 +313,8 @@ class StuckBreaker:
         step_progress = (safe_new_facts > 0) or useful_artifact
         if step_progress:
             self._has_evidence_progress = True
+        if safe_new_facts > 0:
+            self._has_fact_progress = True
 
         if is_error:
             if safe_new_facts == 0:
@@ -407,19 +411,19 @@ class StuckBreaker:
             )
 
         if (
-            not self._has_evidence_progress
+            not self._has_fact_progress
             and self._pivots_issued < cfg.max_pivots
             and effective_step >= self._pivot_step
         ):
             self._pivots_issued += 1
             reason = (
-                f"No new facts or useful artifacts after {effective_step}/{cfg.max_steps} "
+                f"No new facts recorded in FactStore after {effective_step}/{cfg.max_steps} "
                 f"steps (>= {int(round(cfg.pivot_step_ratio * 100))}%)"
             )
             directive = (
                 f"[NUDGE_PIVOT] You have used {effective_step}/{cfg.max_steps} steps "
-                "without recording new facts or producing a useful new artifact. "
-                "Pivot to a different technique/service or summarize what blocked progress "
+                "without recording new facts in FactStore. "
+                "Pivot to a different technique/service or record verified facts "
                 "and finish cleanly."
             )
             return StuckDecision(

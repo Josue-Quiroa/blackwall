@@ -262,3 +262,42 @@ class TestDescribeCapabilities:
         from pentestagent.runtime.docker_runtime import DockerRuntime
 
         assert DockerRuntime().describe_capabilities() == "DockerRuntime (containerized)"
+
+    def test_local_runtime_reports_tool_inventory_and_impacket_smbclient(
+        self, monkeypatch, tmp_path
+    ):
+        import os
+        import shutil
+
+        monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+        fake_smb = tmp_path / "smbclient"
+        fake_smb.write_bytes(b"#!/usr/bin/env python3\n# Impacket smbclient wrapper\n")
+        fake_nmap = tmp_path / "nmap"
+        fake_nmap.write_bytes(b"#!/bin/sh\n")
+
+        which_map = {
+            "nmap": str(fake_nmap),
+            "nxc": str(tmp_path / "nxc"),
+            "curl": str(tmp_path / "curl"),
+            "smbclient": str(fake_smb),
+            "python3": str(tmp_path / "python3"),
+        }
+        monkeypatch.setattr(shutil, "which", lambda name: which_map.get(name))
+
+        caps = LocalRuntime().describe_capabilities()
+        assert "LocalRuntime (non-root" in caps
+        assert "Tools:" in caps
+        assert "nmap" in caps
+        assert "netexec" in caps
+        assert "curl" in caps
+        assert "smbclient(impacket)" in caps
+        assert "python3" in caps
+        assert "Missing:" in caps
+        assert "rpcclient" in caps
+        assert "ldapsearch" in caps
+        assert "kerbrute" in caps
+        assert "smbmap" in caps
+        # Must never leak absolute host paths.
+        assert str(tmp_path) not in caps
+        assert "/usr/bin" not in caps
+        assert "\\" not in caps
