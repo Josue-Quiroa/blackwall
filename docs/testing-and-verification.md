@@ -2,7 +2,7 @@
 
 [← Back to README](../README.md) · [Architecture](architecture.md) · [CLI & Configuration](cli-and-configuration.md) · [PAYG Budget](payg-budget.md)
 
-Blackwall's hardening milestones (`v0.1.0` through `v0.1.2-blackwall-hardened`, unreleased live-lab fixes, and `orchestrator/` Phases 1–6) were built using offline RED/GREEN TDD cycles. The full offline suite reports **1,720 tests passing** (`1,352` unit/security + `345` orchestrator at `96.67%` coverage + `23` integration).
+Blackwall's hardening milestones (`v0.1.0` through `v0.1.2-blackwall-hardened` and unreleased live-lab fixes) were built using offline RED/GREEN TDD cycles. The full offline suite reports **1,400 tests passing** (`1,376` unit/security + `23` integration + `1` MCP scaffold).
 
 ---
 
@@ -11,20 +11,15 @@ Blackwall's hardening milestones (`v0.1.0` through `v0.1.2-blackwall-hardened`, 
 All commands below match `.github/workflows/tests.yml` and run without network access or real LLM API keys:
 
 ```bash
-# Full test suite (unit, security, orchestrator, integration)
+# Full test suite (unit, security, integration)
 pytest tests/ --tb=short -q
-
-# Orchestrator suite with coverage gate (>= 92%; currently 96.67%)
-pytest tests/orchestrator/ -q --cov=orchestrator --cov-report=term-missing --cov-fail-under=92
 
 # Coverage matching CI (pentestagent + mcp_servers)
 pytest tests/unit/ tests/security/ --tb=short -v \
   --cov=pentestagent --cov=mcp_servers --cov-fail-under=30
 
-# Blocking lint & security checks
-ruff check pentestagent/ mcp_servers/ orchestrator/ tests/orchestrator/
-pyright orchestrator/ tests/orchestrator/
-bandit -r orchestrator/
+# Blocking lint check
+ruff check pentestagent/ mcp_servers/
 
 # Blocking type check on the 14 hardened core modules
 pyright \
@@ -62,7 +57,6 @@ pyright \
 | **`tests/security/test_local_secret_and_control_protection.py`** | Global `redact_secrets_in_text()` and `_check_protected_local_paths()` guards |
 | **`tests/security/test_worker_pool_isolation.py`** | Crew `WorkerPool` runtime reuse, scope propagation, `ContextVar` `TaskPlan` isolation, and per-call redacted telemetry |
 | **`tests/unit/`** | 11 subpackages (`agents`, `config`, `interface`, `knowledge`, `llm`, `mcp`, `playbooks`, `runtime`, `store`, `tools`, `workspaces`) + `test_ci_workflow_contract.py` (including `test_cli_loop_and_summary.py`, `test_cli_report_format.py`, `test_crew_wiring.py`, `test_debug_log.py`, `test_batch_facts_and_finish.py`, `test_targets_file_and_cli_scope.py`, and `test_facts_report.py`) |
-| **`tests/orchestrator/`** | 15 modules (**345 tests**, **96.67% coverage**): contracts, SQLite WAL state & coexistence, iterative DAG & Hypothesis properties, `ArtifactMiddleware` & fuzzing, `StuckBreaker`, `EphemeralWorker`, `SnapshotBuilder`, `Strategist`, mocked E2E, 8 profiles, CLI `campaign` (`run`/`resume`/`status`/`inspect`/`report`), TUI state, `CampaignMetricsAnalyzer` (`test_metrics.py`), and 27-task / 442-step / 3-cold-resume stress test (`test_stress_orchestrator.py`) |
 | **`tests/integration/test_agent_loop.py`** | End-to-end mocked agent loop (**23 tests**) |
 | **`tests/test_mcp_scaffold.py`** | MCP server scaffolding checks |
 
@@ -93,4 +87,3 @@ Complete these manual checks in an authorized lab before using Blackwall for liv
 - [ ] **Live `ad-guardian` engine smoke test:** Execute `blackwall-ad-guardian-mcp` against the real `ad-guardian-engine.exe` binary with a fixture JSON (e.g., `02_typical_smb.json`) and/or a lab Domain Controller, confirming `manifest.sha256` verification and `FactStore` promotion via `adg_attach_poc`.
 - [ ] **Interactive TUI session:** Launch `pentestagent -t <lab-target>`, exercise `/assist`, `/agent`, `/crew`, `/report`, `rewind`, and `>> fork`, and confirm Markdown report separation (launch, `/crew`, and `/report` already exercised; `rewind`/`fork` still pending).
 - [ ] **Authenticated MCP HTTP/SSE server:** Start `pentestagent mcp_server --type sse --host 127.0.0.1 --port 8080 --docker` with a `>=32`-char `PENTESTAGENT_MCP_TOKEN` and verify Bearer auth, `Origin` enforcement (`403`), and session handling against a real MCP client.
-- [ ] **Multi-phase `orchestrator/` 3-level lab validation:** Execute Level 1 (smoke + `Ctrl+C`/`resume` + low `MAX_COST_USD`), Level 2 (multi-vector `failed_attempts` pivot + `grep_artifact`), and Level 3 (network/AD `recon` -> `ad` -> `lateral`, >150 steps) following [orchestrator-lab-validation.md](orchestrator-lab-validation.md), and archive JSON/MD reports via `pentestagent campaign report`.

@@ -5,7 +5,7 @@
 All commands, flags, defaults, and environment variables below are taken directly from `pyproject.toml`, `pentestagent/interface/main.py`, `pentestagent/config/`, `docker-compose.yml`, and `.env.example`.
 
 > [!NOTE]
-> CLI flags and environment behavior reflect the current codebase (`v0.1.2-blackwall-hardened` plus unreleased live-lab fixes and `orchestrator/` Phases 1–6). Live NanoGPT + VMware AD lab runs have exercised `run`, `--targets-file`, `--mode crew`, `FactStore`, and `BudgetCircuitBreaker`; Docker daemon, live `ad-guardian` engine, SSE, and live `pentestagent campaign` lab runs remain pending — see [Live Validation Checklist](testing-and-verification.md#live-validation-checklist) and [Orchestrator Lab Validation](orchestrator-lab-validation.md).
+> CLI flags and environment behavior reflect the current codebase (`v0.1.2-blackwall-hardened` plus unreleased live-lab fixes). Live NanoGPT + VMware AD lab runs have exercised `run`, `--targets-file`, `--mode crew`, `FactStore`, and `BudgetCircuitBreaker`; Docker daemon, live `ad-guardian` engine, and SSE remain pending — see [Live Validation Checklist](testing-and-verification.md#live-validation-checklist).
 
 ---
 
@@ -92,22 +92,6 @@ Defined under `[project.scripts]` in `pyproject.toml`:
 | **`workspace`** | `[<name>\|list\|info\|note\|clear\|export\|import]` | Creates/activates, inspects, notes, clears, exports, or imports workspaces |
 | **`target`** | `[-f/--file <path>] [values...]` | Lists or adds IP/CIDR/hostname scope targets for the active workspace |
 
-### `campaign` Subcommands (`orchestrator/campaign_cli.py`)
-
-Multi-phase orchestrated campaigns share the `FactStore` SQLite DB by default (unless `--db` / `--facts-db` is supplied) without altering legacy `pentestagent run` behavior.
-
-| Subcommand | Key Flags / Arguments | Purpose |
-| :--- | :--- | :--- |
-| **`campaign run`** | `-t/--target`, `--scope` (repeatable/CSV), `--targets-file`, `--max-cost` / `--max-cost-usd` (required `> 0`), `--max-steps` (required `>= 1`), `--name`, `--objective`, `-m/--model`, `-d/--docker`, `--unsafe-local`, `--db` / `--facts-db`, `--workspace-dir`, `--no-mcp`, `--max-planner-cycles` (default `20`), `--pricing-file` | Create and run a new orchestrated campaign |
-| **`campaign resume`** | `<campaign_id>`, `-m/--model`, `-d/--docker`, `--unsafe-local`, `--db` / `--facts-db`, `--workspace-dir`, `--no-mcp`, `--max-planner-cycles` (default `20`), `--pricing-file` | Reconcile interrupted tasks and resume in cold start |
-| **`campaign status`** | `<campaign_id>`, `--db` / `--facts-db` | Read-only status, queue breakdown, budget usage, and last activity |
-| **`campaign inspect`** | `<campaign_id>`, `--failed-attempts`, `--artifacts`, `--task <task_id>`, `--limit <N>` (default `50`), `--db` / `--facts-db`, `--workspace-dir` | Read-only inspection of tasks, negative memory, and artifacts (relative paths only) |
-| **`campaign report`** | `<campaign_id>`, `-f/--format {md,json}` (default `md`), `-o/--output <path>`, `--db` / `--facts-db` | Export read-only `CampaignBenchmarkReport` (ANSI-free JSON compatible with PowerShell `ConvertFrom-Json`) |
-
-Deterministic exit codes for `campaign`: `0` (`completed`), `1` (`failed` / `budget_exceeded`), `2` (invalid arguments / missing DB or campaign / invalid scope), `130` (`paused` on `Ctrl+C`).
-
-Canonical fail-closed tool profiles (`orchestrator/profiles.py`): `recon`, `enum`, `web`, `ad`, `exploit`, `privesc`, `lateral`, `verify`. Every profile includes core tools (`record_fact`, `query_facts`, `grep_artifact`, `read_artifact_lines`) and excludes `finish`, `notes`, `spawn_mcp_agent`, `despawn_mcp_agent`, disabled tools, and non-AD MCP servers. `ad` and `verify` include allowlisted `ad-guardian` MCP tools and degrade cleanly when disconnected.
-
 ---
 
 ## Built-In Playbooks & Tools
@@ -133,8 +117,6 @@ Canonical fail-closed tool profiles (`orchestrator/profiles.py`): `recon`, `enum
 | **`record_fact`** | Exempt | Upserts `host` (with optional `services=[...]`), `service`, redacted `credential`, `finding`, or `entity="batch"` (max 50 records) in SQLite `FactStore` |
 | **`query_facts`** | Exempt | Queries the local SQLite `FactStore` |
 | **`finish`** | Exempt | Tracks per-task plan steps (`step_id`, `step_ids`, `complete_all=true`) using `ContextVar`-isolated `ACTIVE_TASK_PLAN` and signals task completion |
-| **`grep_artifact`** | Exempt | Isolated orchestrator tool (`orchestrator/artifacts.py`) searching offloaded artifacts by confined `artifact_id` with regex/fixed-string bounds |
-| **`read_artifact_lines`** | Exempt | Isolated orchestrator tool (`orchestrator/artifacts.py`) reading numbered line slices (max 120 lines/call) from offloaded artifacts |
 
 ---
 
@@ -145,9 +127,6 @@ Canonical fail-closed tool profiles (`orchestrator/profiles.py`): `recon`, `enum
 | **`/assist <task>`** | Single-shot instruction with tool execution |
 | **`/agent <task>`** | Autonomous single-agent loop |
 | **`/crew <task>`** | Multi-agent orchestrator and worker pool |
-| **`/campaign run <objective>`** | Start an orchestrated multi-phase campaign with live status panel |
-| **`/campaign resume <campaign_id>`** | Resume a paused or interrupted campaign |
-| **`/campaign status [campaign_id]`** | Display current campaign queue and dual budget state |
 | **`/interact <task>`** | Guided interactive chat |
 | **`/target <host>`** | Set target scope |
 | **`/tools`** | List available tools |

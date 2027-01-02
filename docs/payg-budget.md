@@ -85,5 +85,3 @@ Via `--pricing-file pricing.json` (matching the same structure):
 
 > [!NOTE]
 > All budget accounting and ledger invariants above are verified offline with mocked LLM responses. Live provider streaming usage behavior (including NanoGPT relay compatibility) remains on the [Live Validation Checklist](testing-and-verification.md#live-validation-checklist).
->
-> Multi-phase orchestrated campaigns (`pentestagent campaign run|resume`, see [CLI & Configuration](cli-and-configuration.md#campaign-subcommands-orchestratorcampaign_cli)) reuse `BudgetCircuitBreaker` for fail-closed two-level enforcement (global campaign cap + per-task cap) with snapshot-delta anti-double-counting.

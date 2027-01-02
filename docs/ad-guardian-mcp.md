@@ -118,5 +118,3 @@ Copy [mcp_examples/stdio/ad-guardian/mcp_servers.json](../mcp_examples/stdio/ad-
 
 > [!NOTE]
 > `ad_guardian_audit.py` references RBCD paths under `AD-008` in its prompt guidance, though the upstream Rust rule currently evaluates Tier-0/GPO ACLs without `msDS-AllowedToActOnBehalfOfOtherIdentity`. Live smoke testing against `ad-guardian-engine.exe` is pending — see [Live Validation Checklist](testing-and-verification.md#live-validation-checklist).
->
-> In orchestrated campaigns (`orchestrator/profiles.py`), the `ad` profile exposes all 5 `adg_*` tools and the `verify` profile exposes `adg_list_findings`, `adg_get_finding`, and `adg_attach_poc`, degrading cleanly to local/core tools when `ad-guardian` is not connected.
